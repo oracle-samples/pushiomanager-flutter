@@ -1,5 +1,6 @@
 ## 7.2.3
 
+- Added Message Center read-status updates, unread counts, and in-app video autoplay and auto-dismiss controls on Android and iOS.
 - Use Flutter 3.38.1 for the plugin and sample app. On iOS, use native SDK 7.2.2 or later and iOS 15 or later.
 - Added APIs for UBI settings, user references, CX Core and CX Analytics event collection, and SDK logging.
 - Added six Android engagement types, including `VIEW_IN_AR` and `COMPLETE_THE_LOOK`.

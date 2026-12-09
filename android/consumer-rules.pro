@@ -27,3 +27,20 @@
 -keep class com.oracle.cx.mobile.location.OracleCXLocationManager {
     public *;
 }
+
+-keepclassmembers class com.pushio.manager.PushIOManager {
+    public void trackMessageCenterMessageStatus(java.lang.String, boolean, com.pushio.manager.PIOMCMessageStatusListener);
+    public void getMessageCenterUnreadCount(java.lang.String, com.pushio.manager.PushIOManager$UnreadMessageCountCallback);
+    public void setMCMessageReadStatusEnabled(boolean);
+    public boolean isMCMessageReadStatusEnabled();
+    public void setIAMVideoAutoPlay(boolean);
+    public boolean isIAMVideoAutoPlayEnabled();
+    public void setIAMVideoAutoDismiss(boolean);
+    public boolean isIAMVideoAutoDismissEnabled();
+}
+-keep interface com.pushio.manager.PIOMCMessageStatusListener { *; }
+-keep interface com.pushio.manager.PushIOManager$UnreadMessageCountCallback { *; }
+-keepclassmembers class com.pushio.manager.PIOMCMessage {
+    public boolean isRead();
+    public java.lang.String getReadTimestamp();
+}

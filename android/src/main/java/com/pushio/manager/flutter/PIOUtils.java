@@ -32,6 +32,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -86,6 +87,14 @@ public class PIOUtils {
     static List<HashMap<String, Object>> messageCenterMessagesAsList(List<PIOMCMessage> messages) {
         List<HashMap<String, Object>> messageList = new ArrayList<>();
 
+        Method isRead = null;
+        Method getReadTimestamp = null;
+        try {
+            getReadTimestamp = PIOMCMessage.class.getMethod("getReadTimestamp");
+            isRead = PIOMCMessage.class.getMethod("isRead");
+        } catch (NoSuchMethodException ignored) {
+        }
+
         for (PIOMCMessage message : messages) {
             HashMap<String, Object> messageMap = new HashMap<>();
             messageMap.put("messageID", message.getId());
@@ -98,6 +107,15 @@ public class PIOUtils {
             messageMap.put("sentTimestamp", getDateAsString(message.getSentTimestamp()));
             messageMap.put("expiryTimestamp", getDateAsString(message.getExpiryTimestamp()));
             messageMap.put("customKeyValuePairs", message.getCustomKeyValue());
+
+            if (isRead != null) {
+                try {
+                    messageMap.put("readStatus", (Boolean) isRead.invoke(message) ? "R" : "U");
+                    messageMap.put("readStatusTimestamp", getReadTimestamp.invoke(message));
+                } catch (ReflectiveOperationException e) {
+                    PIOLogger.v("Unable to read Message Center read status");
+                }
+            }
 
             messageList.add(messageMap);
         }

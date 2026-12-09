@@ -241,6 +241,16 @@
         [self setMessageCenterEnabled:call withResult:result];
     } else if ([@"isMessageCenterEnabled" isEqualToString:call.method]) {
         [self isMessageCenterEnabled:call withResult:result];
+    } else if ([@"trackMessageCenterMessageStatus" isEqualToString:call.method] ||
+               [@"setMCMessageReadStatusEnabled" isEqualToString:call.method] ||
+               [@"isMCMessageReadStatusEnabled" isEqualToString:call.method] ||
+               [@"getMessageCenterUnreadCount" isEqualToString:call.method]) {
+        [self handleMessageReadStatus:call withResult:result];
+    } else if ([@"setInAppMessageVideoAutoPlay" isEqualToString:call.method] ||
+               [@"setInAppMessageVideoAutoDismiss" isEqualToString:call.method] ||
+               [@"getInAppMessageVideoAutoPlayStatus" isEqualToString:call.method] ||
+               [@"getInAppMessageVideoAutoDismissStatus" isEqualToString:call.method]) {
+        [self handleInAppVideoSetting:call withResult:result];
     } else if ([@"fetchMessagesForMessageCenter" isEqualToString:call.method]) {
         [self fetchMessagesForMessageCenter:call withResult:result];
     } else if ([@"fetchRichContentForMessage" isEqualToString:call.method]) {
@@ -1158,6 +1168,90 @@
 -(void)isMessageCenterEnabled:(FlutterMethodCall *)call withResult:(FlutterResult)result {
     BOOL isMessageCenterEnable = [[PushIOManager sharedInstance] isMessageCenterEnabled];
     result(@(isMessageCenterEnable));
+}
+
+- (BOOL)isBooleanArgument:(id)value {
+    return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+- (void)handleMessageReadStatus:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    PushIOManager *sdk = [PushIOManager sharedInstance];
+    if ([call.method isEqualToString:@"isMCMessageReadStatusEnabled"]) {
+        result(@([sdk isMCMessageReadStatusEnabled]));
+        return;
+    }
+    if ([call.method isEqualToString:@"getMessageCenterUnreadCount"]) {
+        NSString *center = call.arguments;
+        if (![center isKindOfClass:NSString.class] || center.length == 0) {
+            result([FlutterError errorWithCode:@"invalid_argument" message:@"A nonempty message center name is required." details:nil]);
+            return;
+        }
+        NSInteger count = [sdk getMessageCenterUnreadCount:center];
+        if (count < 0) {
+            result([FlutterError errorWithCode:@"unread_count_error" message:@"Unable to retrieve the unread count." details:nil]);
+        } else {
+            result(@(count));
+        }
+        return;
+    }
+    if ([call.method isEqualToString:@"setMCMessageReadStatusEnabled"]) {
+        if (![self isBooleanArgument:call.arguments]) {
+            result([FlutterError errorWithCode:@"invalid_argument" message:@"A Boolean setting is required." details:nil]);
+            return;
+        }
+        [sdk setMCMessageReadStatusEnabled:[call.arguments boolValue]];
+        result(nil);
+        return;
+    }
+    NSDictionary *args = [call.arguments isKindOfClass:NSDictionary.class] ? call.arguments : nil;
+    NSString *messageID = args[@"messageID"];
+    NSNumber *status = args[@"status"];
+    if (![messageID isKindOfClass:NSString.class] || messageID.length == 0 || ![self isBooleanArgument:status]) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A message ID and Boolean read status are required." details:nil]);
+        return;
+    }
+    if (![sdk isMCMessageReadStatusEnabled]) {
+        result([FlutterError errorWithCode:@"feature_disabled" message:@"Enable Message Center read status before tracking it." details:nil]);
+        return;
+    }
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    NSString *name = @"message_status";
+    PIOFlutterPendingOperation *operation = [shared beginOperation:name owner:self result:result matchingArguments:nil];
+    if (!operation) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [shared finishOperation:operation name:name response:[FlutterError errorWithCode:@"callback_timeout"
+            message:@"The SDK did not confirm the message read status." details:nil]];
+    });
+    [sdk trackMessageCenterMessageStatus:messageID readStatus:status.boolValue CompletionHandler:^(NSError *error, NSString *response) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shared finishOperation:operation name:name response:error ? [shared flutterError:error] : nil];
+        });
+    }];
+#else
+    result([FlutterError errorWithCode:@"unsupported_operation" message:@"Message read status requires CXMobileSDK." details:call.method]);
+#endif
+}
+
+- (void)handleInAppVideoSetting:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    PushIOManager *sdk = [PushIOManager sharedInstance];
+    if ([call.method isEqualToString:@"getInAppMessageVideoAutoPlayStatus"]) {
+        result(@([sdk getInAppMessageVideoAutoPlayStatus]));
+    } else if ([call.method isEqualToString:@"getInAppMessageVideoAutoDismissStatus"]) {
+        result(@([sdk getInAppMessageVideoAutoDismissStatus]));
+    } else if (![self isBooleanArgument:call.arguments]) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A Boolean setting is required." details:nil]);
+    } else {
+        BOOL enabled = [call.arguments boolValue];
+        BOOL configured = [call.method isEqualToString:@"setInAppMessageVideoAutoPlay"]
+            ? [sdk setInAppMessageVideoAutoPlay:enabled] : [sdk setInAppMessageVideoAutoDismiss:enabled];
+        result(configured == enabled ? nil : [FlutterError errorWithCode:@"video_setting_error"
+            message:@"The SDK did not apply the in-app video setting." details:call.method]);
+    }
+#else
+    result([FlutterError errorWithCode:@"unsupported_operation" message:@"In-app video controls require CXMobileSDK." details:call.method]);
+#endif
 }
 
 -(void)fetchMessagesForMessageCenter:(FlutterMethodCall *)call withResult:(FlutterResult)result {

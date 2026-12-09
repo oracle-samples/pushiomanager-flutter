@@ -86,6 +86,7 @@ NSString *const kORAModules = @"modules";
 - (void)publish:(id)plugin { self.publishedPlugin = plugin; }
 @end
 @interface FlutterMethodCall : NSObject
+@property NSString *method;
 @property id arguments;
 @end
 @implementation FlutterMethodCall
@@ -281,6 +282,20 @@ enum {
     PUSHIO_ENGAGEMENT_METRIC_OTHER = 6,
     PUSHIO_ENGAGEMENT_METRIC_PURCHASE = 7
 };
+@interface PIOMCMessage : NSObject
+@property NSString *messageID, *subject, *message, *iconURL, *messageCenterName, *deeplinkURL, *richMessageHTML, *richMessageURL, *readStatus;
+@property NSDate *sentTimestamp, *expiryTimestamp, *readStatusTimestamp;
+@property NSDictionary *customKeyValuePairs;
+@end
+@implementation PIOMCMessage
+@end
+static dispatch_block_t statusTimeout;
+static void captureStatusDeadline(dispatch_time_t deadline, dispatch_queue_t queue, dispatch_block_t block) {
+    assert(queue == dispatch_get_main_queue());
+    assert(deadline > dispatch_time(DISPATCH_TIME_NOW, 59 * NSEC_PER_SEC));
+    assert(deadline <= dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    statusTimeout = [block copy];
+}
 @interface PushIOManager : NSObject
 @property BOOL delayRegistration;
 @property BOOL useLocation;
@@ -293,6 +308,18 @@ enum {
 @property NSMutableArray<NSNumber *> *engagementMetrics;
 @property NSUInteger regionCalls;
 @property NSError *messageError;
+@property (getter=isMCMessageReadStatusEnabled, setter=setMCMessageReadStatusEnabled:) BOOL readTracking;
+@property BOOL videoPlay, videoDismiss, rejectVideo, lastReadStatus;
+@property NSInteger unreadCount;
+@property NSString *countCenter, *lastReadID;
+@property NSUInteger statusWrites;
+@property (copy) void (^statusCompletion)(NSError *, NSString *);
+- (NSInteger)getMessageCenterUnreadCount:(NSString *)center;
+- (void)trackMessageCenterMessageStatus:(NSString *)messageID readStatus:(BOOL)readStatus CompletionHandler:(void (^)(NSError *, NSString *))completion;
+- (BOOL)setInAppMessageVideoAutoPlay:(BOOL)enabled;
+- (BOOL)setInAppMessageVideoAutoDismiss:(BOOL)enabled;
+- (BOOL)getInAppMessageVideoAutoPlayStatus;
+- (BOOL)getInAppMessageVideoAutoDismissStatus;
 @property NSArray *messages;
 @property NSString *registeredUserID;
 @property BOOL rejectUserID, preferenceSaved;
@@ -337,6 +364,17 @@ enum {
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completion;
 @end
 @implementation PushIOManager
+- (NSInteger)getMessageCenterUnreadCount:(NSString *)center { self.countCenter = center; return self.unreadCount; }
+- (void)trackMessageCenterMessageStatus:(NSString *)messageID readStatus:(BOOL)readStatus CompletionHandler:(void (^)(NSError *, NSString *))completion {
+    self.statusWrites++;
+    self.lastReadID = messageID;
+    self.lastReadStatus = readStatus;
+    self.statusCompletion = completion;
+}
+- (BOOL)setInAppMessageVideoAutoPlay:(BOOL)enabled { if (!self.rejectVideo) self.videoPlay = enabled; return self.videoPlay; }
+- (BOOL)setInAppMessageVideoAutoDismiss:(BOOL)enabled { if (!self.rejectVideo) self.videoDismiss = enabled; return self.videoDismiss; }
+- (BOOL)getInAppMessageVideoAutoPlayStatus { return self.videoPlay; }
+- (BOOL)getInAppMessageVideoAutoDismissStatus { return self.videoDismiss; }
 + (instancetype)sharedInstance { static PushIOManager *sdk; static dispatch_once_t once; dispatch_once(&once, ^{ sdk = [self new]; sdk.bannerHeight = 150; }); return sdk; }
 - (NSString *)getAPIKey { return self.apiKey; }
 - (NSString *)getAccountToken { return self.accountToken; }
@@ -379,11 +417,10 @@ enum {
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion { self.presentCalls++; completion(self.notificationPresentationOptions); }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completion { self.responseCalls++; completion(); }
 @end
-@interface NSArray (TestMessageConversion)
+@interface NSArray (PIOConvert)
 - (NSArray *)messageDictionary;
-@end
-@implementation NSArray (TestMessageConversion)
-- (NSArray *)messageDictionary { return self; }
+- (NSArray *)notificationCategoryArray;
+- (NSString *)dateToString:(NSDate *)date;
 @end
 '''
 
@@ -391,6 +428,101 @@ CHECKS = r'''
 static void drainMainQueue(void) {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
 }
+static id messageSetting(PushIOManagerFlutterPlugin *plugin, NSString *method, id arguments) {
+    FlutterMethodCall *call = [FlutterMethodCall new];
+    call.method = method;
+    call.arguments = arguments;
+    __block NSUInteger callbacks = 0;
+    __block id value;
+    FlutterResult result = ^(id response) { callbacks++; value = response; };
+    if ([method containsString:@"InAppMessageVideo"]) {
+        [plugin handleInAppVideoSetting:call withResult:result];
+    } else {
+        [plugin handleMessageReadStatus:call withResult:result];
+    }
+    assert(callbacks == 1);
+    return value;
+}
+
+static void checkMessageStatusAndVideo(PushIOManagerFlutterPlugin *plugin, PushIOManager *sdk) {
+    PIOMCMessage *message = [PIOMCMessage new];
+    message.messageID = @"id";
+    message.readStatus = @"READ";
+    message.readStatusTimestamp = [NSDate dateWithTimeIntervalSince1970:1710000000];
+    message.sentTimestamp = message.readStatusTimestamp;
+    NSDictionary *item = [@[message] messageDictionary].firstObject;
+    assert([item[@"messageID"] isEqual:@"id"]);
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    assert([item[@"readStatus"] isEqual:@"READ"] && [item[@"readStatusTimestamp"] isEqual:item[@"sentTimestamp"]]);
+    message.readStatus = nil; message.readStatusTimestamp = nil;
+    item = [@[message] messageDictionary].firstObject;
+    assert(!item[@"readStatus"] && !item[@"readStatusTimestamp"]);
+
+    assert([messageSetting(plugin, @"isMCMessageReadStatusEnabled", nil) isEqual:@NO]);
+    NSDictionary *read = @{@"messageID": @"one", @"status": @YES};
+    assert([((FlutterError *)messageSetting(plugin, @"trackMessageCenterMessageStatus", read)).code isEqual:@"feature_disabled"]);
+    assert(sdk.statusWrites == 0);
+    for (NSNumber *flag in @[@YES, @NO, @YES]) {
+        assert(messageSetting(plugin, @"setMCMessageReadStatusEnabled", flag) == nil);
+        assert([messageSetting(plugin, @"isMCMessageReadStatusEnabled", nil) isEqual:flag]);
+    }
+    for (id invalid in @[@1, @"true", NSNull.null]) {
+        for (NSString *name in @[@"setMCMessageReadStatusEnabled", @"setInAppMessageVideoAutoPlay", @"setInAppMessageVideoAutoDismiss"]) {
+            assert([((FlutterError *)messageSetting(plugin, name, invalid)).code isEqual:@"invalid_argument"]);
+        }
+    }
+    for (id invalid in @[[NSNull null], @{}, @{@"messageID": @"", @"status": @YES}, @{@"messageID": @"one", @"status": @1}]) {
+        assert([((FlutterError *)messageSetting(plugin, @"trackMessageCenterMessageStatus", invalid)).code isEqual:@"invalid_argument"]);
+    }
+    assert(sdk.statusWrites == 0);
+    for (id invalid in @[@"", NSNull.null]) {
+        assert([((FlutterError *)messageSetting(plugin, @"getMessageCenterUnreadCount", invalid)).code isEqual:@"invalid_argument"]);
+    }
+    for (NSNumber *count in @[@0, @4]) {
+        sdk.unreadCount = count.integerValue;
+        assert([messageSetting(plugin, @"getMessageCenterUnreadCount", @"Primary") isEqual:count]);
+        assert([sdk.countCenter isEqual:@"Primary"]);
+    }
+    sdk.unreadCount = -1;
+    assert([((FlutterError *)messageSetting(plugin, @"getMessageCenterUnreadCount", @"Primary")).code isEqual:@"unread_count_error"]);
+
+    FlutterMethodCall *call = [FlutterMethodCall new];
+    call.method = @"trackMessageCenterMessageStatus"; call.arguments = read;
+    __block NSUInteger callbacks = 0;
+    [plugin handleMessageReadStatus:call withResult:^(id value) { assert(value == nil); callbacks++; }];
+    assert(callbacks == 0 && sdk.statusWrites == 1 && sdk.lastReadStatus && [sdk.lastReadID isEqual:@"one"]);
+    dispatch_block_t firstDeadline = statusTimeout;
+    void (^firstCompletion)(NSError *, NSString *) = sdk.statusCompletion;
+    NSDictionary *unread = @{@"messageID": @"two", @"status": @NO};
+    assert([((FlutterError *)messageSetting(plugin, call.method, unread)).code isEqual:@"message_status_in_progress"]);
+    assert(sdk.statusWrites == 1);
+    firstCompletion(nil, @"recorded"); drainMainQueue();
+    assert(callbacks == 1);
+    call.arguments = unread;
+    [plugin handleMessageReadStatus:call withResult:^(id value) { assert([((FlutterError *)value).code isEqual:@"42"]); callbacks++; }];
+    assert(!sdk.lastReadStatus && [sdk.lastReadID isEqual:@"two"] && sdk.statusWrites == 2);
+    firstDeadline(); firstCompletion(nil, @"late"); drainMainQueue(); assert(callbacks == 1);
+    NSError *error = [NSError errorWithDomain:@"status" code:42 userInfo:nil];
+    sdk.statusCompletion(error, nil); sdk.statusCompletion(nil, @"duplicate"); drainMainQueue(); assert(callbacks == 2);
+    [plugin handleMessageReadStatus:call withResult:^(id value) { assert([((FlutterError *)value).code isEqual:@"callback_timeout"]); callbacks++; }];
+    statusTimeout(); sdk.statusCompletion(nil, @"late"); drainMainQueue(); assert(callbacks == 3);
+
+    for (NSNumber *flag in @[@YES, @NO]) {
+        NSNumber *other = flag.boolValue ? @NO : @YES;
+        assert(messageSetting(plugin, @"setInAppMessageVideoAutoPlay", flag) == nil);
+        assert(messageSetting(plugin, @"setInAppMessageVideoAutoDismiss", other) == nil);
+        assert([messageSetting(plugin, @"getInAppMessageVideoAutoPlayStatus", nil) isEqual:flag]);
+        assert([messageSetting(plugin, @"getInAppMessageVideoAutoDismissStatus", nil) isEqual:other]);
+    }
+    sdk.rejectVideo = YES;
+    assert([((FlutterError *)messageSetting(plugin, @"setInAppMessageVideoAutoPlay", @YES)).code isEqual:@"video_setting_error"]);
+#else
+    assert(!item[@"readStatus"] && !item[@"readStatusTimestamp"]);
+    assert([((FlutterError *)messageSetting(plugin, @"getMessageCenterUnreadCount", @"Primary")).code isEqual:@"unsupported_operation"]);
+    assert([((FlutterError *)messageSetting(plugin, @"setInAppMessageVideoAutoPlay", @YES)).code isEqual:@"unsupported_operation"]);
+#endif
+}
+
 int main(void) {
     @autoreleasepool {
         id previousInterception = [[NSUserDefaults standardUserDefaults] objectForKey:@"PIODeeplinkHandler"];
@@ -398,6 +530,7 @@ int main(void) {
         PushIOManagerFlutterPlugin *plugin = [PushIOManagerFlutterPlugin new];
         PushIOManager *sdk = [PushIOManager sharedInstance];
         FlutterMethodCall *call = [FlutterMethodCall new];
+        checkMessageStatusAndVideo(plugin, sdk);
         sdk.engagementMetrics = [NSMutableArray new];
         for (int metric = 8; metric <= 13; metric++) {
             call.arguments = @{@"metric": @(metric)};
@@ -1004,9 +1137,12 @@ class IOSBridgeTest(unittest.TestCase):
         plugin_names = ["beginOperation:owner:result:matchingArguments:", "finishOperation:name:response:", "requestNotificationAuthorizations:categories:result:", "registerForAllRemoteNotificationTypes:withResult:", "fetchRichContentForMessage:withResult:", "application:didFailToRegisterForRemoteNotificationsWithError:", "userNotificationCenter:willPresentNotification:withCompletionHandler:", "userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:", "sharedInstance", "registerWithRegistrar", "detachFromEngineForRegistrar", "broadcastMethod", "setup", "setUpDeeplinkHandler", "onDeepLinkReceived", "onMessageCenterUpdate", "setInterceptDeepLink", "handleOpenURL", "setInAppMessageBannerHeight", "registerApp", "fetchMessagesForMessageCenter", "trackConversionEvent", "didEnterGeoRegion", "didExitGeoRegion", "didEnterBeaconRegion", "didExitBeaconRegion", "setDeviceToken", "sendPluginResult", "flutterError", "registerUserId", "setBooleanPreference", "registerForAllRemoteNotificationTypesWithCategories", "registerForNotificationAuthorizations", "setInAppCustomCloseButton", "application:openURL:options:", "application:continueUserActivity:restorationHandler:", "scene:openURLContexts:", "scene:willConnectToSession:options:", "scene:continueUserActivity:", "application:didReceiveRemoteNotification:fetchCompletionHandler:", "application:didRegisterForRemoteNotificationsWithDeviceToken:"]
         plugin_names.extend(("registrationConfiguration", "startRegistration:", "setDelayRegistration", "trackEngagement:withResult:"))
         methods = [method(plugin, name) for name in plugin_names]
+        methods.extend((method(plugin, "isBooleanArgument"), method(plugin, "handleInAppVideoSetting"),
+                        method(plugin, "handleMessageReadStatus").replace("dispatch_after(", "captureStatusDeadline(")))
         declarations = "\n".join(body[:body.index("{")].strip() + ";" for body in methods)
         source = STUBS + "\n@implementation NSDictionary (PIOConvert)\n" + "\n".join(method(converters, name) for name in converter_names) + "\n@end\n"
-        source += "\n@implementation NSArray (PIOConvert)\n" + method(array_converters, "notificationCategoryArray") + "\n@end\n"
+        source += "\n@implementation NSArray (PIOConvert)\n" + "\n".join(
+            method(array_converters, name) for name in ("dateToString", "messageDictionary", "notificationCategoryArray")) + "\n@end\n"
         operation = re.search(r"@interface PIOFlutterPendingOperation.*?@implementation PIOFlutterPendingOperation.*?@end", plugin, re.S).group()
         properties = re.search(r"@interface PushIOManagerFlutterPlugin \(\).*?@end", plugin, re.S).group()
         properties = "\n".join(re.findall(r"@property[^;]+;", properties))

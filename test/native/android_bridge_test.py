@@ -81,8 +81,8 @@ class MethodCall {
 }
 interface Result {void success(Object o);void error(String c,String m,Object d);void notImplemented();}
 class Reply implements Result {
-    int successes,errors,missing; String code; Object value;Runnable onSuccess;
-    public void success(Object o){successes++;value=o;if(onSuccess!=null)onSuccess.run();} public void error(String c,String m,Object d){errors++;code=c;}
+    int successes,errors,missing; String code,message; Object value,details;Runnable onSuccess;
+    public void success(Object o){successes++;value=o;if(onSuccess!=null)onSuccess.run();} public void error(String c,String m,Object d){errors++;code=c;message=m;details=d;}
     public void notImplemented(){missing++;}
     int count(){return successes+errors+missing;}
 }
@@ -100,6 +100,9 @@ class PIOMCMessageError {String getErrorMessage(){return "fetch failed";}String 
 interface PIOMCMessageListener {void onSuccess(String center,List<PIOMCMessage> messages);void onFailure(String center,PIOMCMessageError error);}
 class PIOMCMessageException extends Exception {}
 class PIOMCMessage {
+    boolean read;String readAt;
+    public boolean isRead(){return read;}
+    public String getReadTimestamp(){return readAt;}
     final String id;PIOMCMessage(String id){this.id=id;}String getId(){return id;}
     String getSubject(){return null;}String getMessage(){return null;}String getIconUrl(){return null;}
     String getMessageCenterName(){return "Primary";}String getDeeplinkUrl(){return null;}String getRichMessageUrl(){return null;}
@@ -201,6 +204,10 @@ class PushIOManager {
     static PushIOManager instance=new PushIOManager(); static PushIOManager getInstance(Context c){return instance;}
     static String getLibVersion(){return "fixture";}
     boolean excluded,failReference; String activeReference,referenceUser; List<String> references;int referenceRemovals;
+    boolean readTracking,videoAutoPlay,videoAutoDismiss,lastStatus;
+    String trackedId,countCenter;
+    com.pushio.manager.PIOMCMessageStatusListener statusListener;
+    com.pushio.manager.PushIOManager.UnreadMessageCountCallback countCallback;
     // OPTIONAL_REFERENCE_METHODS_BEGIN
     public void excludeUserIdFromUBI(boolean value){excluded=value;}
     public boolean getExcludeUserIdFromUBI(){return excluded;}
@@ -210,6 +217,18 @@ class PushIOManager {
     public void removeAllReferences(){referenceRemovals++;references=null;activeReference=null;}
     public void setCurrentActiveReference(String value){activeReference=value;}
     public String getCurrentActiveReference(){return activeReference;}
+    public void setMCMessageReadStatusEnabled(boolean enabled){readTracking=enabled;}
+    public boolean isMCMessageReadStatusEnabled(){return readTracking;}
+    public void setIAMVideoAutoPlay(boolean enabled){videoAutoPlay=enabled;}
+    public boolean isIAMVideoAutoPlayEnabled(){return videoAutoPlay;}
+    public void setIAMVideoAutoDismiss(boolean enabled){videoAutoDismiss=enabled;}
+    public boolean isIAMVideoAutoDismissEnabled(){return videoAutoDismiss;}
+    public void trackMessageCenterMessageStatus(String id,boolean status,com.pushio.manager.PIOMCMessageStatusListener listener){
+        trackedId=id;lastStatus=status;statusListener=listener;
+    }
+    public void getMessageCenterUnreadCount(String center,com.pushio.manager.PushIOManager.UnreadMessageCountCallback callback){
+        countCenter=center;countCallback=callback;
+    }
     // OPTIONAL_REFERENCE_METHODS_END
     String registeredUserId="previous-user",submittedUserId;
     boolean synchronousUserRegistration;
@@ -430,7 +449,134 @@ public class AndroidBridgeTest {
         }
         p.onDetachedFromEngine(new FlutterPluginBinding());
     }
+    static void messageControls() {
+        PushIOManagerFlutterPlugin plugin = attached();
+        PushIOManager sdk = PushIOManager.instance;
+        boolean available = Boolean.getBoolean("references.available");
+        String[][] settings = {
+            {"setMCMessageReadStatusEnabled", "isMCMessageReadStatusEnabled"},
+            {"setInAppMessageVideoAutoPlay", "getInAppMessageVideoAutoPlayStatus"},
+            {"setInAppMessageVideoAutoDismiss", "getInAppMessageVideoAutoDismissStatus"}
+        };
+        for (String[] setting : settings) {
+            for (boolean enabled : new boolean[]{true, false}) {
+                Reply write = call(plugin, setting[0], enabled);
+                Reply read = call(plugin, setting[1], null);
+                check(write.count() == 1 && read.count() == 1, "setting replies once: " + setting[0]);
+                if (available) {
+                    check(write.successes == 1 && write.value == null && Boolean.valueOf(enabled).equals(read.value),
+                            "setting gets native value: " + setting[0]);
+                } else {
+                    check("unsupported_operation".equals(write.code) && "unsupported_operation".equals(read.code),
+                            "older SDK reports unavailable: " + setting[0]);
+                }
+            }
+            check("invalid_argument".equals(call(plugin, setting[0], "true").code), "setting rejects non-Boolean");
+        }
+        PIOMCMessage msg = new PIOMCMessage("m");
+        for (boolean read : new boolean[]{false, true}) {
+            msg.read = read;
+            msg.readAt = read ? "2026-12-01T23:15:01Z" : null;
+            Map<String,Object> payload = PIOUtils.messageCenterMessagesAsList(List.of(msg)).get(0);
+            check("m".equals(payload.get("messageID")), "older fields survive read-status serialization");
+            if (available) {
+                check((read ? "R" : "U").equals(payload.get("readStatus"))
+                        && Objects.equals(msg.readAt, payload.get("readStatusTimestamp")), "read status and timestamp");
+            } else {
+                check(!payload.containsKey("readStatus") && !payload.containsKey("readStatusTimestamp"),
+                        "older SDK omits unavailable read status");
+            }
+        }
+        check("invalid_argument".equals(call(plugin,"getMessageCenterUnreadCount"," ").code), "empty center rejected");
+        check("invalid_argument".equals(call(plugin,"trackMessageCenterMessageStatus",Map.of("messageID","m","status","R")).code),
+                "non-Boolean read status rejected");
+        Map<String,Object> mutation = Map.of("messageID", "m", "status", false);
+        Reply status = call(plugin, "trackMessageCenterMessageStatus", mutation);
+        Reply count = call(plugin, "getMessageCenterUnreadCount", "Primary");
+        if (!available) {
+            check("unsupported_operation".equals(status.code) && "unsupported_operation".equals(count.code),
+                    "older SDK completes optional Message Center calls");
+            plugin.onDetachedFromEngine(new FlutterPluginBinding());
+            return;
+        }
+        check("feature_disabled".equals(status.code) && sdk.statusListener == null, "disabled tracking replies before native call");
+        check(count.count() == 0 && "Primary".equals(sdk.countCenter), "count waits for named center");
+        sdk.countCallback.onUnreadCount(3);
+        sdk.countCallback.onUnreadCount(-1);
+        plugin.mUIThreadHandler.drain();
+        check(count.count() == 1 && Integer.valueOf(3).equals(count.value), "first count completes once");
+        count = call(plugin, "getMessageCenterUnreadCount", "Primary");
+        sdk.countCallback.onUnreadCount(0);
+        plugin.mUIThreadHandler.drain();
+        check(count.count() == 1 && Integer.valueOf(0).equals(count.value), "zero is a valid count");
+        count = call(plugin, "getMessageCenterUnreadCount", "Primary");
+        sdk.countCallback.onUnreadCount(-1);
+        plugin.mUIThreadHandler.drain();
+        check(count.count() == 1 && "unread_count_error".equals(count.code), "negative native sentinel is an error");
+        count = call(plugin, "getMessageCenterUnreadCount", "Primary");
+        plugin.mUIThreadHandler.advanceTime(30_000);
+        sdk.countCallback.onUnreadCount(12);
+        plugin.mUIThreadHandler.drain();
+        check(count.count() == 1 && "callback_timeout".equals(count.code), "missing DB callback terminates once");
+        call(plugin, "setMCMessageReadStatusEnabled", true);
+        status = call(plugin, "trackMessageCenterMessageStatus", mutation);
+        check(status.count() == 0 && "m".equals(sdk.trackedId) && !sdk.lastStatus, "unread update waits for native acknowledgment");
+        com.pushio.manager.PIOMCMessageStatusListener first = sdk.statusListener;
+        PushIOManagerFlutterPlugin second = new PushIOManagerFlutterPlugin();
+        second.onAttachedToEngine(new FlutterPluginBinding());
+        Reply overlap = call(second, "trackMessageCenterMessageStatus", mutation);
+        check(overlap.count() == 1 && "message_status_in_progress".equals(overlap.code) && first == sdk.statusListener,
+                "concurrent engine cannot overwrite the same SDK listener slot");
+        first.onSuccess();
+        first.onFailure("m", "late failure");
+        plugin.mUIThreadHandler.drain();
+        check(status.count() == 1 && status.successes == 1, "status acknowledgment completes once");
+        status = call(plugin, "trackMessageCenterMessageStatus", Map.of("messageID","m","status",true));
+        check(sdk.lastStatus && sdk.statusListener != first, "read update can follow acknowledgment");
+        sdk.statusListener.onFailure("m", "server declined");
+        plugin.mUIThreadHandler.drain();
+        check(status.count() == 1 && "message_status_error".equals(status.code)
+                && "server declined".equals(status.message) && "m".equals(status.details), "native error message and ID preserved");
+        status = call(plugin, "trackMessageCenterMessageStatus", mutation);
+        plugin.mUIThreadHandler.advanceTime(60_000);
+        check("callback_timeout".equals(status.code), "missing status acknowledgment is unconfirmed");
+        com.pushio.manager.PIOMCMessageStatusListener timedOut = sdk.statusListener;
+        PushIOManagerFlutterPlugin.MessageCenterReply reserved = PushIOManagerFlutterPlugin.messageStatusRequests.get("m");
+        check(reserved.result == null && reserved.owner.get() == plugin && plugin.messageCenterReplies.isEmpty(),
+                "timed-out reservation drops the Flutter result and weakly references the engine");
+        Map<String,Object> opposite = Map.of("messageID", "m", "status", true);
+        overlap = call(second, "trackMessageCenterMessageStatus", opposite);
+        check("message_status_in_progress".equals(overlap.code) && sdk.statusListener == timedOut && !sdk.lastStatus,
+                "opposite status from a second engine cannot replace a timed-out SDK listener");
+        timedOut.onSuccess();
+        plugin.mUIThreadHandler.drain();
+        check(status.count() == 1 && !PushIOManagerFlutterPlugin.messageStatusRequests.containsKey("m"),
+                "late acknowledgment releases the reservation without a second reply");
+        Reply retried = call(second, "trackMessageCenterMessageStatus", opposite);
+        check(retried.count() == 0 && sdk.lastStatus && sdk.statusListener != timedOut,
+                "second engine can submit its opposite update after the old acknowledgment");
+        timedOut.onSuccess();
+        plugin.mUIThreadHandler.drain();
+        check(retried.count() == 0, "old success cannot acknowledge a retry");
+        sdk.statusListener.onFailure("m", "retry rejected");
+        second.mUIThreadHandler.drain();
+        check(retried.count() == 1 && "message_status_error".equals(retried.code) && "retry rejected".equals(retried.message),
+                "retried update reports only its own native result");
+        count = call(plugin, "getMessageCenterUnreadCount", "Primary");
+        status = call(plugin, "trackMessageCenterMessageStatus", mutation);
+        plugin.onDetachedFromEngine(new FlutterPluginBinding());
+        reserved = PushIOManagerFlutterPlugin.messageStatusRequests.get("m");
+        check(reserved.result == null && reserved.owner.get() == plugin && plugin.messageCenterReplies.isEmpty(),
+                "detached reservation holds no Flutter result and weakly references the engine");
+        sdk.statusListener.onSuccess();
+        sdk.countCallback.onUnreadCount(1);
+        plugin.mUIThreadHandler.drain();
+        check(status.count() == 1 && count.count() == 1 && "engine_detached".equals(status.code)
+                && "engine_detached".equals(count.code), "engine detach completes both outstanding callbacks once");
+        second.onDetachedFromEngine(new FlutterPluginBinding());
+    }
     public static void main(String[] args)throws Exception {
+        messageControls();
         requiredEventInputs();
         collectorCopies();
         references();
@@ -730,7 +876,10 @@ def check_release_shrinking(plugin, out):
             "public interface Result {void success(Object value);void notImplemented();}}",
         "com/pushio/manager/PushIOManager.java":
             "package com.pushio.manager;public class PushIOManager {"
-            'public static String getLibVersion(){return "7.0.0";}public String getCurrentActiveReference(){return "ACTIVE";}}',
+            'public static String getLibVersion(){return "7.0.0";}public String getCurrentActiveReference(){return "ACTIVE";}'
+            "public boolean isIAMVideoAutoPlayEnabled(){return true;}"
+            "public interface UnreadMessageCountCallback{void onUnreadCount(int count);}"
+            "public void getMessageCenterUnreadCount(String name,UnreadMessageCountCallback callback){callback.onUnreadCount(4);}}",
         "com/pushio/manager/PIOLogger.java":
             "package com.pushio.manager;public class PIOLogger {public static void v(String message){}}",
         "com/oracle/cx/mobile/location/OracleCXLocationManager.java":
@@ -740,6 +889,10 @@ def check_release_shrinking(plugin, out):
             "import " + plugin_name + ";import " + method_call + ";"
             "import io.flutter.plugin.common.MethodChannel.Result;"
             "public class AuditR8 {public static void main(String[] args)throws Exception{"
+            "if(args.length==4){Object sdk=new com.pushio.manager.PushIOManager();Class<?> type=Class.forName(args[1]);"
+            "Object cb=java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),new Class[]{type},"
+            "(p,m,a)->{System.out.println(m.getName()+a[0]);return null;});"
+            "sdk.getClass().getMethod(args[2],String.class,type).invoke(sdk,args[3],cb);return;}"
             "if(args.length==2){Object sdk=new com.pushio.manager.PushIOManager();"
             "System.out.println(sdk.getClass().getMethod(args[1]).invoke(sdk));return;}"
             "if(args.length==3){Object module=Class.forName(args[1]).getConstructor().newInstance();"
@@ -782,8 +935,15 @@ def check_release_shrinking(plugin, out):
             response = subprocess.check_output([str(java_home / "bin/java"), "-cp", str(output),
                                                 "AuditR8", "references", "getCurrentActiveReference"], text=True).strip()
             assert response == "ACTIVE", response
+            response = subprocess.check_output([str(java_home / "bin/java"), "-cp", str(output),
+                                                "AuditR8", "video", "isIAMVideoAutoPlayEnabled"], text=True).strip()
+            assert response == "true", response
+            response = subprocess.check_output([str(java_home / "bin/java"), "-cp", str(output), "AuditR8", "unread",
+                                                "com.pushio.manager.PushIOManager$UnreadMessageCountCallback",
+                                                "getMessageCenterUnreadCount", "Primary"], text=True).strip()
+            assert response == "onUnreadCount4", response
     assert "consumerProguardFiles 'consumer-rules.pro'" in (ROOT / "android/build.gradle").read_text()
-    print("Android R8: consumer rules preserve reflective API, reference getter and optional Location facade; negative control fails as expected")
+    print("Android R8: consumer rules preserve reflective API, video getter, unread callback, reference getter and optional Location facade; negative control fails as expected")
 
 
 def main():
@@ -801,6 +961,10 @@ def main():
         "onNewIntent", "handleIntent", "notifyApp", "setInterceptDeepLink",
         "isResponsysPush", "addInteractiveNotificationCategory", "fetchRichContentForMessage",
         "finishRichContent", "setInAppMessageBannerHeight", "getLibVersion",
+        "trackMessageCenterMessageStatus", "getMessageCenterUnreadCount", "messageCenterRequest", "messageSetting",
+        "setMCMessageReadStatusEnabled", "isMCMessageReadStatusEnabled",
+        "setInAppMessageVideoAutoPlay", "setInAppMessageVideoAutoDismiss",
+        "getInAppMessageVideoAutoPlayStatus", "getInAppMessageVideoAutoDismissStatus",
         "referenceOperation", "excludeUserIdFromUBI", "getExcludeUserIdFromUBI", "setReferences",
         "setReference", "removeReference", "removeAllReferences", "setCurrentActiveReference",
         "getCurrentActiveReference", "analyticsStrings", "getDataContainerString",
@@ -833,8 +997,14 @@ def main():
         sources = {
             "Support.java": support,
             "PushIOManagerFlutterPlugin.java": "import java.util.*; import java.util.concurrent.*; import java.lang.reflect.Method; import java.lang.reflect.InvocationTargetException; import java.lang.reflect.Proxy; import java.lang.ref.WeakReference;\nclass PushIOManagerFlutterPlugin implements PIOMessageCenterUpdateListener {\n" + fields + methods.replace("@Override", "").replace("private static ORAProduct ", "static ORAProduct ").replace("private static ORAProductMeta ", "static ORAProductMeta ") + "\n}",
-            "PIOUtils.java": "import java.util.*;import java.text.*;\nclass PIOUtils {\n" + utility_methods + "\n}",
+            "PIOUtils.java": "import java.util.*;import java.text.*;import java.lang.reflect.Method;\nclass PIOUtils {\n" + utility_methods + "\n}",
             "AndroidBridgeTest.java": CHECKS,
+            "PIOMCMessageStatusListener.java": (
+                "package com.pushio.manager; public interface PIOMCMessageStatusListener {"
+                "void onSuccess(); void onFailure(String id, String error);}"),
+            "PushIOManager.java": (
+                "package com.pushio.manager; public class PushIOManager {"
+                "public interface UnreadMessageCountCallback {void onUnreadCount(int count);}}"),
             "OracleCXLocationManager.java": "package com.oracle.cx.mobile.location;public class OracleCXLocationManager {}",
         }
         for name, content in sources.items():
@@ -842,6 +1012,8 @@ def main():
         for available in (False, True):
             fixture = support if available else re.sub(
                 r"    // OPTIONAL_REFERENCE_METHODS_BEGIN.*?    // OPTIONAL_REFERENCE_METHODS_END", "", support, flags=re.S)
+            if not available:
+                fixture = re.sub(r"    public (?:boolean isRead|String getReadTimestamp)\(\)[^\n]+", "", fixture)
             (out / "Support.java").write_text(fixture)
             subprocess.run(["javac", "-d", str(out), *[str(out / name) for name in sources]], check=True)
             subprocess.run(["java", "-Dreferences.available=" + str(available).lower(),

@@ -365,6 +365,15 @@ IAM can also be displayed on-demand using custom triggers.
     PushIOManager.trackEvent("custom_event_name");
     ```
 
+With native SDK 7.2.2, you can control whether an in-app video plays automatically and whether its message closes when playback finishes. Each setting has its own getter.
+
+```dart
+await PushIOManager.setInAppMessageVideoAutoPlay(false);
+await PushIOManager.setInAppMessageVideoAutoDismiss(true);
+final autoPlay = await PushIOManager.getInAppMessageVideoAutoPlayStatus();
+final autoDismiss = await PushIOManager.getInAppMessageVideoAutoDismissStatus();
+```
+
 #### For iOS
 
 These below steps are required for iOS In-App Messages.
@@ -390,6 +399,19 @@ PushIOManager.fetchMessagesForMessageCenter("Primary").then<void>((messages) {
   }
 }).catchError((error) => print("Message Center error: $error"));
 ```
+
+With native SDK 7.2.2, enable Message Center and read-status tracking before reporting a change. Pass `true` to mark a message as read or `false` to mark it as unread. Await the update before requesting the unread count for that Message Center.
+
+```dart
+await PushIOManager.setMessageCenterEnabled(true);
+await PushIOManager.setMCMessageReadStatusEnabled(true);
+await PushIOManager.trackMessageCenterMessageStatus(messageID, true);
+final unread = await PushIOManager.getMessageCenterUnreadCount('Primary');
+```
+
+`isMCMessageReadStatusEnabled()` returns the current tracking setting. Fetched messages expose `readStatus` and `readStatusTimestamp` when the SDK supplies them. Both fields are nullable.
+
+Read-status updates complete when the native SDK replies. A `callback_timeout` after 60 seconds means the update is unconfirmed. Overlapping updates return `message_status_in_progress` for the same message ID on Android or for any pending status update on iOS. After an Android timeout, the same ID stays reserved until the SDK replies or the app process restarts, because Android identifies replies by message ID alone. An Android unread-count request also returns `callback_timeout` if the SDK does not reply within 30 seconds.
 
 - To get the message content call,
 
