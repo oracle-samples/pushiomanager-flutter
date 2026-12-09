@@ -1179,7 +1179,7 @@ await ORAInfinityDataContainer().loadFromConfigFile();
 static Future<void> setLogLevel(LogLevel level);
 ```
 
-Set the Infinity log threshold to `NONE`, `ERROR`, `WARN`, or `VERBOSE` on either platform, or to `INFO` or `DEBUG` on iOS.
+Sets the log level for the Infinity Analytics SDK. Both Android and iOS support NONE, ERROR, WARN, INFO, DEBUG, and VERBOSE. Use NONE to turn off logging, WARN to log warnings and errors, or VERBOSE to get the most detail when troubleshooting.
 
 ```dart
 await ORALogger.setLogLevel(LogLevel.WARN);
