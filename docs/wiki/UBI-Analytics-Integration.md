@@ -1179,7 +1179,7 @@ await ORAInfinityDataContainer().loadFromConfigFile();
 static Future<void> setLogLevel(LogLevel level);
 ```
 
-Sets the log level for the Infinity Analytics SDK. Both Android and iOS support NONE, ERROR, WARN, INFO, DEBUG, and VERBOSE. Use NONE to turn off logging, WARN to log warnings and errors, or VERBOSE to get the most detail when troubleshooting.
+Sets the log level for the Infinity Analytics. Both Android and iOS support NONE, ERROR, WARN, INFO, DEBUG, and VERBOSE. Use NONE to turn off logging, WARN to log warnings and errors, or VERBOSE to get the most detail when troubleshooting.
 
 ```dart
 await ORALogger.setLogLevel(LogLevel.WARN);
