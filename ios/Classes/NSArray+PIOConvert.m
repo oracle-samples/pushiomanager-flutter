@@ -7,7 +7,11 @@
 
 #import "NSArray+PIOConvert.h"
 #import "NSDictionary+PIOConvert.h"
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+#import <CXMobileSDK/CXMobileSDK.h>
+#else
 #import <CX_Mobile_SDK/CX_Mobile_SDK.h>
+#endif
 
 @implementation NSArray (PIOConvert)
 - (NSArray *)messageDictionary {
@@ -34,11 +38,14 @@
 - (NSArray *)notificationCategoryArray {
   NSMutableArray *categories = [NSMutableArray array];
   for (NSDictionary *category in self) {
-      PIONotificationCategory *categoryDetails = [category notificationCategory];
-      if(categoryDetails != nil) {
-          [categories addObject:categoryDetails];
+      if (![category isKindOfClass:[NSDictionary class]]) {
+          return nil;
       }
-   
+      PIONotificationCategory *categoryDetails = [category notificationCategory];
+      if (categoryDetails == nil) {
+          return nil;
+      }
+      [categories addObject:categoryDetails];
   }
   return categories;
 }

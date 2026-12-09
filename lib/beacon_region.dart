@@ -48,7 +48,7 @@ class BeaconRegion {
         json['zoneId'],
         json['source'],
         json['dwellTime'] as int?,
-        json['extra']);
+        json['extra'] == null ? null : Map<String, String>.from(json['extra']));
   }
 
   Map<String, dynamic> toJson() => {

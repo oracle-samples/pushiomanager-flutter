@@ -3,39 +3,26 @@
 
 import 'package:pushiomanager_flutter/pushiomanager_flutter.dart';
 import 'package:pushiomanager_flutter/utils.dart';
-import 'dart:io';
 
 class ConversionEvent {
   String? orderId;
   double? orderTotal;
   int? orderQuantity;
-  late EngagementType conversionType;
+  EngagementType conversionType;
   Map<String, String>? customProperties;
 
-  ConversionEvent(String? orderId, double? orderTotal, int? orderQuantity,
-      EngagementType conversionType, Map<String, String>? customProperties) {
-    this.orderId = orderId;
-    this.orderTotal = orderTotal;
-    this.orderQuantity = orderQuantity;
-    this.customProperties = customProperties;
-
-    if (Platform.isIOS) {
-      int engagementMetric = engagementTypeToInt(conversionType);
-      engagementMetric =
-          ((engagementMetric < 6) ? (engagementMetric - 1) : engagementMetric);
-      this.conversionType = engagementTypeFromInt(engagementMetric);
-    } else {
-      this.conversionType = conversionType;
-    }
-  }
+  ConversionEvent(this.orderId, this.orderTotal, this.orderQuantity,
+      this.conversionType, this.customProperties);
 
   static ConversionEvent fromJson(dynamic json) {
     return ConversionEvent(
         json['orderId'],
-        json['orderTotal'] as double?,
+        (json['orderTotal'] as num?)?.toDouble(),
         json['orderQuantity'] as int?,
         engagementTypeFromInt(json['conversionType'] as int),
-        json['customProperties']);
+        json['customProperties'] == null
+            ? null
+            : Map<String, String>.from(json['customProperties']));
   }
 
   Map<String, dynamic> toJson() => {

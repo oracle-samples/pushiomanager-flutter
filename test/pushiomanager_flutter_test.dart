@@ -7,27 +7,29 @@ import 'package:pushiomanager_flutter/pushiomanager_flutter.dart';
 
 void main() {
   const MethodChannel channel = MethodChannel('pushiomanager_flutter');
+  const nativeSdkVersion = 'native-sdk-version';
 
   TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final calls = <MethodCall>[];
 
   setUp(() {
-    channel.setMockMethodCallHandler((MethodCall methodCall) async {
-      if (methodCall.method == 'getPlatformVersion') {
-        return PushIOManager.getLibVersion();
-      } else if (methodCall.method == 'getAPIKey') {
-        return null;
-      } else {
-        return null;
-      }
+    calls.clear();
+    messenger.setMockMethodCallHandler(channel, (MethodCall methodCall) async {
+      calls.add(methodCall);
+      return methodCall.method == 'getLibVersion' ? nativeSdkVersion : null;
     });
   });
 
   tearDown(() {
-    channel.setMockMethodCallHandler(null);
+    messenger.setMockMethodCallHandler(channel, null);
   });
 
-  test('getPlatformVersion', () async {
-    expect(await PushIOManager.getLibVersion(), '6.48');
+  test('getLibVersion returns the native SDK version', () async {
+    expect(await PushIOManager.getLibVersion(), nativeSdkVersion);
+    expect(calls.single.method, 'getLibVersion');
+    expect(calls.single.arguments, isNull);
   });
 
   test('getAPIKey', () async {

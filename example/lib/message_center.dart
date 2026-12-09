@@ -25,7 +25,7 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
     super.dispose();
   }
 
-  static Route<Object> _dialogBuilder(BuildContext context, Object? arguments) {
+  static Route<void> _dialogBuilder(BuildContext context, Object? arguments) {
     return DialogRoute<void>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
@@ -38,7 +38,7 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
               child: Text("Close"))
         ],
       ),
-    ) as Route<Object>;
+    );
   }
 
   @override
@@ -53,23 +53,25 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
                 ),
             itemCount: widget.messages.length,
             itemBuilder: (context, index) {
+              final message = widget.messages[index];
               return VisibilityDetector(
                   key: Key(index.toString()),
                   onVisibilityChanged: (VisibilityInfo info) {
                     if (info.visibleFraction == 1) {
                       PushIOManager.trackMessageCenterDisplayEngagement(
-                          widget.messages[index].messageID);
+                          message.messageID);
                     }
                   },
                   child: ListTile(
-                    leading: CircleAvatar(
-                      backgroundImage:
-                          NetworkImage(widget.messages[index].iconURL!),
-                    ),
-                    title: Text(widget.messages[index].subject!),
-                    subtitle: Text(widget.messages[index].message!),
+                    leading: message.iconURL?.isNotEmpty == true
+                        ? CircleAvatar(
+                            backgroundImage: NetworkImage(message.iconURL!),
+                          )
+                        : null,
+                    title: Text(message.subject ?? ''),
+                    subtitle: Text(message.message ?? ''),
                     onTap: () {
-                      onMessageSelected(widget.messages[index]);
+                      onMessageSelected(message);
                     },
                   ));
             }));
@@ -83,11 +85,13 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
   }
 
   showRichContent(MessageCenterMessage message, Map<String, String> response) {
+    if (!mounted) return;
+
     String? richContentHtml;
     if (response['richContent'] != null) {
       richContentHtml = response['richContent'];
     } else {
-      richContentHtml = message.message;
+      richContentHtml = message.message ?? '';
     }
 
     Navigator.of(context)
@@ -97,6 +101,8 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
   }
 
   showToast(String message) {
+    if (!mounted) return;
+
     final snackBar = SnackBar(content: Text(message));
     ScaffoldMessenger.of(context).showSnackBar(snackBar);
   }

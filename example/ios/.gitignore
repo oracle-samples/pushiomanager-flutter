@@ -21,9 +21,11 @@ Flutter/Generated.xcconfig
 Flutter/app.flx
 Flutter/app.zip
 Flutter/flutter_assets/
+Flutter/ephemeral/
 Flutter/flutter_export_environment.sh
 ServiceDefinitions.json
 Runner/GeneratedPluginRegistrant.*
+Runner/pushio_config.json
 
 # Exceptions to above rules.
 !default.mode1v3

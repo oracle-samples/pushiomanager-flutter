@@ -4,11 +4,12 @@
 name: pushiomanager_flutter
 description: Flutter plugin for Responsys Mobile SDK
 
-version: 7.0.1
+version: 7.2.3
 repository: https://github.com/oracle-samples/pushiomanager-flutter
 
 environment:
-  sdk: '>=2.14.0 <4.0.0'
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '3.38.1'
 
 dependencies:
   flutter:
