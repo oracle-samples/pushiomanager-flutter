@@ -25,6 +25,7 @@ This plugin makes it easy to integrate the Responsys Mobile SDK with your Flutte
   * [Handling Deeplink](#handling-deeplink)
 - [Support](#support)
 - [License](#license)
+- [UBI Analytics Integration](https://github.com/oracle-samples/pushiomanager-flutter/wiki/UBI-Analytics-Integration)
 
 <br/>
 
