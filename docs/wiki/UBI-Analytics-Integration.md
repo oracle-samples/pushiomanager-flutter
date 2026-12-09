@@ -1,4 +1,4 @@
-With version 7.2.3 of the Responsys Flutter plugin, you can record how people use your Android and iOS apps, from opening a screen to completing a purchase. Attach product IDs, quantities, playback positions, or your own string properties to give each event context. You can also control whether events include the registered Responsys user ID, inspect the event queue, and pause or resume transmission.
+With version 7.2.3 of the Responsys Flutter plugin, you can integrate Oracle UBI Analytics in your mobile app, from opening a screen to completing a purchase. Attach product IDs, quantities, playback positions, or your own string properties to give each event context. You can also control whether events include the registered Responsys user ID.
 
 ## Setup
 
@@ -21,7 +21,7 @@ With version 7.2.3 of the Responsys Flutter plugin, you can record how people us
 
 ## UBI API reference
 
-Expand a method to see its signature, purpose, and example. Run each example inside an `async` function with the imports below. An event map describes what the SDK processed locally. Server delivery happens separately.
+Run each example inside an `async` function with the imports below.
 
 ```dart
 import 'dart:io' show Platform;
