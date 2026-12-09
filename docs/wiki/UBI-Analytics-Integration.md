@@ -2,7 +2,27 @@ With version 7.2.3 of the Responsys Flutter plugin, you can integrate Oracle UBI
 
 ## Setup
 
-1. Complete the native SDK setup for your Flutter app, then obtain the `oracle.json` for your analytics environment. If you use Oracle’s sample, set `ora_dc_account_guid` to your Oracle Infinity account GUID and check that `ora_dc_collection_url` points to your collection endpoint. Keep the filename lowercase. Your app uses its existing `pushio_config.json` for push configuration. [Oracle configuration guide and sample](https://docs.oracle.com/en/cloud/saas/marketing/infinity-develop/sdks/core-module-android/installation_guide.html)
+1. Complete the native SDK setup for your Flutter app. Save the following example as `oracle.json`. Replace `YOUR_ACCOUNT_GUID` with your Oracle Infinity account GUID and set `ora_dc_collection_url` to your collection endpoint. Keep both the `ORACORE` and `ORAINFINITY` sections because the startup code below loads both modules. Your app uses its existing `pushio_config.json` for push configuration. [Oracle Core configuration](https://docs.oracle.com/en/cloud/saas/marketing/infinity-develop/sdks/core-module-android/installation_guide.html) · [Oracle Infinity configuration](https://docs.oracle.com/en/cloud/saas/marketing/infinity-develop/docs/sdk/infinity/android/android_overview.htm)
+
+   ```json
+   {
+     "config_version": "1.0",
+     "ORACORE": {
+       "ora_dc_end_point_config": [
+         {
+           "ora_dc_collection_url": "https://dc.oracleinfinity.io/v3/",
+           "ora_dc_account_guid": "YOUR_ACCOUNT_GUID",
+           "ora_dc_retry_count": "2"
+         }
+       ],
+       "ora_dc_send_interval_millis": "10000"
+     },
+     "ORAINFINITY": {
+       "ora_dc_video_load_auto_enabled": "true"
+     }
+   }
+   ```
+
 2. **Android.** From the Flutter project root, create `android/app/src/main/assets/` if needed. Copy the file to `android/app/src/main/assets/oracle.json` so Gradle packages it at the root of the app’s native assets.
 3. **iOS.** Open `ios/Runner.xcworkspace` in Xcode. Drag `oracle.json` into the **Runner** group, copy it into the project, and select the **Runner** app target. Under **Runner → Build Phases → Copy Bundle Resources**, verify that `oracle.json` appears once. This places the file in the app’s main bundle.
 4. **Load the configuration at startup.** In your existing `main()`, initialize Flutter and await both configuration loads before recording events. The example uses `MyApp` as the app’s existing root widget. Rebuild and relaunch each app after adding the native resources. When shipping new configuration values to existing installs, increase `config_version`. [Oracle configuration versioning](https://docs.oracle.com/en/cloud/saas/marketing/infinity-develop/docs/sdk/core/ios/using_the_core_module_ios.htm)
