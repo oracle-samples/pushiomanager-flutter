@@ -8,7 +8,6 @@ package com.pushio.manager.flutter;
 
 import android.app.Activity;
 import android.content.Context;
-import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -33,6 +32,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -87,6 +87,14 @@ public class PIOUtils {
     static List<HashMap<String, Object>> messageCenterMessagesAsList(List<PIOMCMessage> messages) {
         List<HashMap<String, Object>> messageList = new ArrayList<>();
 
+        Method isRead = null;
+        Method getReadTimestamp = null;
+        try {
+            getReadTimestamp = PIOMCMessage.class.getMethod("getReadTimestamp");
+            isRead = PIOMCMessage.class.getMethod("isRead");
+        } catch (NoSuchMethodException ignored) {
+        }
+
         for (PIOMCMessage message : messages) {
             HashMap<String, Object> messageMap = new HashMap<>();
             messageMap.put("messageID", message.getId());
@@ -100,6 +108,15 @@ public class PIOUtils {
             messageMap.put("expiryTimestamp", getDateAsString(message.getExpiryTimestamp()));
             messageMap.put("customKeyValuePairs", message.getCustomKeyValue());
 
+            if (isRead != null) {
+                try {
+                    messageMap.put("readStatus", (Boolean) isRead.invoke(message) ? "R" : "U");
+                    messageMap.put("readStatusTimestamp", getReadTimestamp.invoke(message));
+                } catch (ReflectiveOperationException e) {
+                    PIOLogger.v("Unable to read Message Center read status");
+                }
+            }
+
             messageList.add(messageMap);
         }
 
@@ -108,7 +125,7 @@ public class PIOUtils {
 
     private static String getDateAsString(Date date) {
         if (date != null) {
-            DateFormat df = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZZZZZ", Locale.getDefault());
+            DateFormat df = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZZZZZ", Locale.US);
             df.setTimeZone(TimeZone.getDefault());
             return df.format(date);
         }
@@ -132,9 +149,15 @@ public class PIOUtils {
         region.setZoneName((String) regionMap.get("zoneName"));
         region.setZoneId((String) regionMap.get("zoneId"));
         region.setSource((String) regionMap.get("source"));
-        region.setDeviceBearing((Double) regionMap.get("deviceBearing"));
-        region.setDeviceSpeed((Double) regionMap.get("deviceSpeed"));
-        region.setDwellTime((Integer) regionMap.get("dwellTime"));
+        if (regionMap.get("deviceBearing") != null) {
+            region.setDeviceBearing((Double) regionMap.get("deviceBearing"));
+        }
+        if (regionMap.get("deviceSpeed") != null) {
+            region.setDeviceSpeed((Double) regionMap.get("deviceSpeed"));
+        }
+        if (regionMap.get("dwellTime") != null) {
+            region.setDwellTime((Integer) regionMap.get("dwellTime"));
+        }
 
         if (regionMap.containsKey("extra")) {
             
@@ -163,8 +186,12 @@ public class PIOUtils {
         region.setBeaconTag((String) regionMap.get("beaconTag"));
         region.setBeaconProximity((String) regionMap.get("beaconProximity"));
         region.setiBeaconUUID((String) regionMap.get("iBeaconUUID"));
-        region.setiBeaconMajor((Integer) regionMap.get("iBeaconMajor"));
-        region.setiBeaconMinor((Integer) regionMap.get("iBeaconMinor"));
+        if (regionMap.get("iBeaconMajor") != null) {
+            region.setiBeaconMajor((Integer) regionMap.get("iBeaconMajor"));
+        }
+        if (regionMap.get("iBeaconMinor") != null) {
+            region.setiBeaconMinor((Integer) regionMap.get("iBeaconMinor"));
+        }
         region.setEddyStoneID1((String) regionMap.get("eddyStoneId1"));
         region.setEddyStoneID2((String) regionMap.get("eddyStoneId2"));
 
@@ -172,7 +199,9 @@ public class PIOUtils {
         region.setZoneName((String) regionMap.get("zoneName"));
         region.setZoneId((String) regionMap.get("zoneId"));
         region.setSource((String) regionMap.get("source"));
-        region.setDwellTime((Integer) regionMap.get("dwellTime"));
+        if (regionMap.get("dwellTime") != null) {
+            region.setDwellTime((Integer) regionMap.get("dwellTime"));
+        }
 
         if (regionMap.containsKey("extra")) {
             Map<String, String> extraData = (Map<String, String>) regionMap.get("extra");
@@ -182,18 +211,6 @@ public class PIOUtils {
         }
 
         return region;
-    }
-
-    static <K, V> void dumpMap(Map<K, V> map) {
-        if (map == null) {
-            return;
-        }
-
-        PIOLogger.v("FL dM dumping map...");
-
-        for (Map.Entry<K, V> entry : map.entrySet()) {
-            PIOLogger.v("FL dM " + entry.getKey() + " : " + entry.getValue());
-        }
     }
 
     static Map<String, Object> notificationCategoryToMap(PIOInteractiveNotificationCategory notificationCategory) {
@@ -268,8 +285,12 @@ public class PIOUtils {
         conversionEvent.setOrderId((String) conversionEventMap.get("orderId"));
 
         try{
-            conversionEvent.setOrderAmount((Double) conversionEventMap.get("orderTotal"));
-            conversionEvent.setOrderQuantity((Integer) conversionEventMap.get("orderQuantity"));
+            if (conversionEventMap.get("orderTotal") != null) {
+                conversionEvent.setOrderAmount((Double) conversionEventMap.get("orderTotal"));
+            }
+            if (conversionEventMap.get("orderQuantity") != null) {
+                conversionEvent.setOrderQuantity((Integer) conversionEventMap.get("orderQuantity"));
+            }
         }catch(NumberFormatException | ClassCastException e){
             PIOLogger.v("FL cEFRM "+e);
         }
@@ -283,12 +304,6 @@ public class PIOUtils {
         }
 
         return conversionEvent;
-    }
-
-    static String getContainerAppName(Context context) {
-        ApplicationInfo applicationInfo = context.getApplicationInfo();
-        int resId = applicationInfo.labelRes;
-        return (resId == 0 ? applicationInfo.nonLocalizedLabel.toString() : context.getString(resId));
     }
 
     static String getAppStringResource(Context context, String res) {
@@ -341,12 +356,12 @@ public class PIOUtils {
             }
         }
 
-        double width = obj.optDouble("width");
+        double width = obj.optDouble("width", 30.0);
         if (width <= 0.0) {
             width = 30.0;
         }
 
-        double height = obj.optDouble("height");
+        double height = obj.optDouble("height", 30.0);
         if (height <= 0.0) {
             height = 30.0;
         }

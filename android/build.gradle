@@ -2,7 +2,7 @@
 // Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl.
 
 group 'com.pushio.manager.flutter'
-version '7.0.1'
+version '7.2.3'
 
 buildscript {
     repositories {
@@ -11,7 +11,7 @@ buildscript {
     }
 
     dependencies {
-        classpath 'com.android.tools.build:gradle:7.4.2'
+        classpath 'com.android.tools.build:gradle:8.11.1'
     }
 }
 
@@ -25,24 +25,34 @@ rootProject.allprojects {
 apply plugin: 'com.android.library'
 
 dependencies {
-    compileOnly 'com.google.firebase:firebase-messaging:18.0.0'
-    implementation project(":PushIOManager")
-    implementation "androidx.work:work-runtime:2.9.0"
+    compileOnly 'com.google.firebase:firebase-messaging:25.1.3'
+    api project(":PushIOManager")
+    implementation "androidx.work:work-runtime:2.11.2"
     implementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'
-    implementation 'com.android.support:support-annotations:28.0.0'
-    implementation 'org.jetbrains:annotations:15.0'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
+    implementation 'androidx.security:security-crypto:1.1.0'
+    implementation 'androidx.localbroadcastmanager:localbroadcastmanager:1.1.0'
+    implementation 'com.google.android.gms:play-services-base:18.10.1'
+    implementation 'com.google.android.gms:play-services-cloud-messaging:17.4.0'
+    implementation 'androidx.room:room-runtime:2.8.5'
+    implementation 'net.zetetic:sqlcipher-android:4.17.0'
+    implementation 'androidx.sqlite:sqlite:2.7.1'
 }
 
 android {
 
-    if (project.android.hasProperty("namespace")) {
-        namespace 'com.pushio.manager.flutter'
+    namespace 'com.pushio.manager.flutter'
+
+    compileSdkVersion 36
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
-    compileSdkVersion 34
-
     defaultConfig {
-        minSdkVersion 21
+        consumerProguardFiles 'consumer-rules.pro'
+        minSdkVersion 24
         targetSdkVersion 34
     }
 }

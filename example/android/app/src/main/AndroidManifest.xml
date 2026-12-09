@@ -70,7 +70,7 @@
                <data android:scheme="@string/uri_identifier" />
            </intent-filter>
        </receiver>
-       <activity android:name="com.pushio.manager.iam.ui.PushIOMessageViewActivity" android:permission="${applicationId}.permission.SHOW_IAM" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:exported="true">
+       <activity android:name="com.pushio.manager.iam.ui.PushIOMessageViewActivity" android:permission="${applicationId}.permission.RSYS_SHOW_IAM" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:exported="true">
            <intent-filter tools:ignore="AppLinkUrlError">
                <action android:name="android.intent.action.VIEW" />
                <category android:name="android.intent.category.BROWSABLE" />

@@ -1,5 +1,6 @@
 .DS_Store
 .dart_tool/
+.fvm/
 *.aar
 .packages
 .pub/
@@ -11,5 +12,16 @@ pubspec.lock
 .flutter-plugins-dependencies
 .flutter-plugins
 .vscode/
+__pycache__/
+*.py[cod]
 ios/PushIOManager
 example/android/app/src/main/assets/
+
+# Generated knowledge graphs and sidecars
+graphify-out/
+.graphify*
+
+CXMobileSDK.xcframework/
+*.jks
+*.keystore
+google-services.json

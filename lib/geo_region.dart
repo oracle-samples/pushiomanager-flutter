@@ -30,10 +30,10 @@ class GeoRegion {
         json['zoneName'],
         json['zoneId'],
         json['source'],
-        json['deviceBearing'] as double?,
-        json['deviceSpeed'] as double?,
+        (json['deviceBearing'] as num?)?.toDouble(),
+        (json['deviceSpeed'] as num?)?.toDouble(),
         json['dwellTime'] as int?,
-        json['extra']);
+        json['extra'] == null ? null : Map<String, String>.from(json['extra']));
   }
 
   Map<String, dynamic> toJson() => {

@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface NSArray (PIOConvert)
 - (NSArray *)messageDictionary;
 - (NSArray *)preferencesDictionary;
-- (NSArray *)notificationCategoryArray;
+- (nullable NSArray *)notificationCategoryArray;
 - (NSString *)JSON;
 @end
 

@@ -1,5 +1,4 @@
-import 'dart:io';
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_sample_app/message_center.dart';
@@ -51,6 +50,8 @@ class MyHomePage extends StatefulWidget {
 }
 
 class _MyHomePageState extends State<MyHomePage> {
+  bool _registering = false;
+  String? _registrationStatus;
   TextEditingController userIdController = new TextEditingController();
   TextEditingController badgeCountController = new TextEditingController();
   TextEditingController iamEventController = new TextEditingController();
@@ -118,13 +119,18 @@ class _MyHomePageState extends State<MyHomePage> {
                                     padding: EdgeInsets.fromLTRB(0, 20, 0, 10),
                                     child: Center(
                                         child: ElevatedButton(
-                                      onPressed: () {
-                                        registerApp();
-                                      },
+                                      onPressed:
+                                          _registering ? null : registerApp,
                                       child: Text('REGISTER',
                                           style: TextStyle(
                                               fontWeight: FontWeight.bold)),
-                                    )))
+                                    ))),
+                                if (_registrationStatus != null)
+                                  Semantics(
+                                    liveRegion: true,
+                                    child: Text(_registrationStatus!,
+                                        textAlign: TextAlign.center),
+                                  ),
                               ],
                             ))),
                     Card(
@@ -300,7 +306,7 @@ class _MyHomePageState extends State<MyHomePage> {
                                 Center(
                                     child: ElevatedButton(
                                   onPressed: () {
-                                    trackEvent("\$Browsed")();
+                                    trackEvent("\$Browsed");
                                   },
                                   child: Text('TRACK EVENT - BROWSED',
                                       style: TextStyle(
@@ -311,7 +317,7 @@ class _MyHomePageState extends State<MyHomePage> {
                                     child: Center(
                                         child: ElevatedButton(
                                       onPressed: () {
-                                        trackEvent("\AddedItemToCart")();
+                                        trackEvent("\$AddedItemToCart");
                                       },
                                       child: Text('TRACK EVENT - ADD TO CART',
                                           style: TextStyle(
@@ -380,7 +386,7 @@ class _MyHomePageState extends State<MyHomePage> {
                                 Center(
                                     child: ElevatedButton(
                                   onPressed: () {
-                                    setPreference(PreferenceType.STRING)();
+                                    setPreference(PreferenceType.STRING);
                                   },
                                   child: Text('SET STRING PREFERENCE',
                                       style: TextStyle(
@@ -391,7 +397,7 @@ class _MyHomePageState extends State<MyHomePage> {
                                     child: Center(
                                         child: ElevatedButton(
                                       onPressed: () {
-                                        setPreference(PreferenceType.NUMBER)();
+                                        setPreference(PreferenceType.NUMBER);
                                       },
                                       child: Text('SET NUMBER PREFERENCE',
                                           style: TextStyle(
@@ -463,31 +469,61 @@ class _MyHomePageState extends State<MyHomePage> {
     });
   }
 
-  void registerApp() {
-    if (Platform.isAndroid) {
-      PushIOManager.registerAppForPush(true, false)
-          .then((_) => showToast("Registration Successful"))
-          .catchError((error) {
-        showToast("Registration error: $error");
-      });
-    } else if (Platform.isIOS) {
-      PushIOManager.registerForAllRemoteNotificationTypes().then((_) {
-        PushIOManager.registerApp().then((_) {
-          showToast("App Registration Successful");
-        }).catchError((e) {
-          showToast("App Registration failed: " + e.message);
-        });
-      }).catchError((e) {
-        showToast("App Registration failed: " + e.message);
-      });
+  Future<void> registerApp() async {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        await PushIOManager.registerAppForPush(true, false);
+        showToast('Registration Successful');
+      } catch (error) {
+        showToast('Registration error: $error');
+      }
+      return;
     }
+    if (defaultTargetPlatform != TargetPlatform.iOS || _registering) return;
+    setState(() {
+      _registering = true;
+      _registrationStatus = 'Requesting notification permission…';
+    });
+    String result;
+    try {
+      await PushIOManager.registerForAllRemoteNotificationTypes();
+      if (!mounted) return;
+      setState(() => _registrationStatus = 'Registering with Responsys…');
+      await PushIOManager.registerApp();
+      result = 'App Registration Successful';
+    } on PlatformException catch (error) {
+      final details = error.details;
+      if (error.code == 'registration_failed' &&
+          details is Map &&
+          details['reason'] == 'callback_timeout') {
+        result = 'The registration callback timed out. '
+            'This device may already be registered with Responsys.';
+      } else {
+        result = 'App Registration failed: ${error.message ?? error.code}';
+      }
+    } catch (error) {
+      result = 'App Registration failed: $error';
+    }
+    if (!mounted) return;
+    setState(() {
+      _registering = false;
+      _registrationStatus = result;
+    });
   }
 
-  void registerUserId() {
+  Future<void> registerUserId() async {
     final String userId = userIdController.text;
-    print("UserID: $userId");
+    if (userId.trim().isEmpty) {
+      showToast("Enter a user ID");
+      return;
+    }
 
-    PushIOManager.registerUserId(userId);
+    try {
+      await PushIOManager.registerUserId(userId);
+      showToast("User ID registered successfully");
+    } catch (error) {
+      showToast("Unable to register user ID: $error");
+    }
   }
 
   void trackEngagement() {
@@ -508,19 +544,23 @@ class _MyHomePageState extends State<MyHomePage> {
     PushIOManager.trackEvent(event, properties: null);
   }
 
-  void fetchMessages() {
-    PushIOManager.fetchMessagesForMessageCenter("Primary").then((messages) => {
-          if (messages != null && messages.isNotEmpty)
-            {
-              Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (context) =>
-                          MessageCenterPage(messages: messages)))
-            }
-          else
-            {showToast("No Message Center Messages")}
-        });
+  Future<void> fetchMessages() async {
+    try {
+      final messages =
+          await PushIOManager.fetchMessagesForMessageCenter("Primary");
+      if (!mounted) return;
+
+      if (messages != null && messages.isNotEmpty) {
+        Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (context) => MessageCenterPage(messages: messages)));
+      } else {
+        showToast("No Message Center Messages");
+      }
+    } catch (error) {
+      showToast("Error fetching messages: $error");
+    }
   }
 
   trackEvent(String eventName) {
@@ -537,7 +577,7 @@ class _MyHomePageState extends State<MyHomePage> {
 
     PushIOManager.onGeoRegionEntered(region)
         .then((response) => showToast(
-            "$response['regionType'] with ID - $response['regionID'] successfully reported"))
+            "${response['regionType']} with ID - ${response['regionID']} successfully reported"))
         .catchError((error) =>
             showToast("Unable to report \$GEOFENCE_ENTRY event: $error"));
   }
@@ -561,7 +601,7 @@ class _MyHomePageState extends State<MyHomePage> {
 
     PushIOManager.onBeaconRegionEntered(region)
         .then((response) => showToast(
-            "$response['regionType'] with ID - $response['regionID'] successfully reported"))
+            "${response['regionType']} with ID - ${response['regionID']} successfully reported"))
         .catchError((error) =>
             showToast("Unable to report \$BEACON_ENTRY event: $error"));
   }
@@ -592,10 +632,11 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void setMessageCenterBadgeCount() {
-    int badgeCount = 0;
-
-    if (badgeCountController.text.isNotEmpty) {
-      badgeCount = int.parse(badgeCountController.text);
+    final text = badgeCountController.text.trim();
+    final badgeCount = text.isEmpty ? 0 : int.tryParse(text);
+    if (badgeCount == null || badgeCount < 0 || badgeCount > 0x7fffffff) {
+      showToast("Enter a valid non-negative badge count");
+      return;
     }
 
     print("Badge count is $badgeCount");
@@ -606,6 +647,8 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   showToast(String message) {
+    if (!mounted) return;
+
     final snackBar = SnackBar(content: Text(message));
     ScaffoldMessenger.of(context).showSnackBar(snackBar);
   }

@@ -5,31 +5,67 @@
 */
 
 #import "PushIOManagerFlutterPlugin.h"
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+#import <CXMobileSDK/CXMobileSDK.h>
+#else
 #import <CX_Mobile_SDK/CX_Mobile_SDK.h>
+#endif
+#if !__has_include(<CXMobileSDK/CXMobileSDK.h>)
 #import <CX_Mobile_SDK/ORACoreConfig.h>
+#endif
 #import "NSDictionary+PIOConvert.h"
 #import "NSArray+PIOConvert.h"
 #import <UserNotifications/UserNotifications.h>
 #import <UIKit/UIKit.h>
 
+// ORAConfigSetting is forward-declared by the framework, which omits its metadata header.
+@protocol PIOFlutterConfigMetadata <NSObject>
+- (NSString *)keyName;
+- (NSString *)keyDescription;
+- (NSString *)getDefaultValue;
+@end
+
+@interface PIOFlutterPendingOperation : NSObject
+@property (strong, nonatomic) NSMapTable<PushIOManagerFlutterPlugin *, NSMutableArray<FlutterResult> *> *resultsByOwner;
+@property (copy, nonatomic) NSArray *matchingArguments;
+@property (nonatomic) BOOL waitingForAPNs;
+@property (nonatomic) BOOL receivedAPNsToken;
+@end
+
+@implementation PIOFlutterPendingOperation
+@end
+
 @interface PushIOManagerFlutterPlugin ()<PIODeepLinkDelegate>
 @property (strong, nonatomic) FlutterMethodChannel *channel;
+@property (strong, nonatomic) NSHashTable<PushIOManagerFlutterPlugin *> *engineInstances;
+@property (strong, nonatomic) NSMutableDictionary<NSString *, PIOFlutterPendingOperation *> *pendingOperations;
+@property (strong, nonatomic) NSMutableArray<PIOFlutterPendingOperation *> *queuedRegistrations;
+@property (strong, nonatomic) dispatch_queue_t registrationQueue;
 @end
 
 
 @implementation PushIOManagerFlutterPlugin
 + (instancetype)sharedInstance {
-static PushIOManagerFlutterPlugin *sharedInstance = nil;
-static dispatch_once_t onceToken;
-dispatch_once(&onceToken, ^{
-    sharedInstance = [PushIOManagerFlutterPlugin new];
-    
-    ORACoreConfig *config = [[ORACoreConfig alloc] init];
-    [config setConfigValue:@"rsys" forKey:kORAModules];
-    
-    [sharedInstance setUpDeeplinkHandler];
-});
-return sharedInstance;
+    static PushIOManagerFlutterPlugin *sharedInstance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sharedInstance = [PushIOManagerFlutterPlugin new];
+        // SDK delegates are process-wide; each Flutter engine owns its channel.
+        sharedInstance.engineInstances = [NSHashTable weakObjectsHashTable];
+        sharedInstance.pendingOperations = [NSMutableDictionary new];
+        sharedInstance.queuedRegistrations = [NSMutableArray new];
+        sharedInstance.registrationQueue = dispatch_queue_create("com.pushio.flutter.registration", DISPATCH_QUEUE_SERIAL);
+
+#if !__has_include(<CXMobileSDK/CXMobileSDK.h>)
+        ORACoreConfig *config = [[ORACoreConfig alloc] init];
+        [config setConfigValue:@"rsys" forKey:kORAModules];
+#endif
+
+        [sharedInstance setUpDeeplinkHandler];
+        [[NSNotificationCenter defaultCenter] addObserver:sharedInstance selector:@selector(onDeepLinkReceived:) name:PIORsysWebURLResolvedNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:sharedInstance selector:@selector(onMessageCenterUpdate:) name:PIOMessageCenterUpdateNotification object:nil];
+    });
+    return sharedInstance;
 }
 
 -(void) setUpDeeplinkHandler {
@@ -45,19 +81,127 @@ return sharedInstance;
                                      methodChannelWithName:@"pushiomanager_flutter"
                                      binaryMessenger:[registrar messenger]];
     
-    PushIOManagerFlutterPlugin* instance = [PushIOManagerFlutterPlugin sharedInstance];
-    [registrar addMethodCallDelegate:instance channel:flutterChannel];
-
-    [registrar addApplicationDelegate:instance];
-    [registrar addSceneDelegate:instance];
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    PushIOManagerFlutterPlugin *instance = [PushIOManagerFlutterPlugin new];
     instance.channel = flutterChannel;
+    [shared.engineInstances addObject:instance];
+    [registrar addMethodCallDelegate:instance channel:flutterChannel];
+    [registrar publish:instance];
+
+    static dispatch_once_t applicationDelegateOnce;
+    dispatch_once(&applicationDelegateOnce, ^{
+        [registrar addApplicationDelegate:shared];
+    });
+    [registrar addSceneDelegate:instance];
     
     if ([UNUserNotificationCenter currentNotificationCenter].delegate == nil) {
-        [UNUserNotificationCenter currentNotificationCenter].delegate = instance;
+        [UNUserNotificationCenter currentNotificationCenter].delegate = shared;
     }
-    [[NSNotificationCenter defaultCenter] addObserver:instance selector:@selector(onDeepLinkReceived:) name:PIORsysWebURLResolvedNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:instance selector:@selector(onMessageCenterUpdate:) name:PIOMessageCenterUpdateNotification object:nil];
-    [instance setup];
+    [shared setup];
+}
+
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    [shared.engineInstances removeObject:self];
+    NSMutableArray *cancelledResults = [NSMutableArray new];
+    @synchronized (shared) {
+        NSArray *operations = [shared.pendingOperations.allValues arrayByAddingObjectsFromArray:shared.queuedRegistrations];
+        for (PIOFlutterPendingOperation *operation in operations) {
+            NSArray<FlutterResult> *results = [operation.resultsByOwner objectForKey:self];
+            if (results) {
+                [cancelledResults addObjectsFromArray:results];
+                [operation.resultsByOwner removeObjectForKey:self];
+                if (operation.resultsByOwner.count == 0) {
+                    [shared.queuedRegistrations removeObjectIdenticalTo:operation];
+                }
+                // The SDK slot stays reserved until its uncorrelated callback returns.
+            }
+        }
+    }
+    for (FlutterResult result in cancelledResults) {
+        result([FlutterError errorWithCode:@"engine_detached" message:@"Flutter engine detached during the operation." details:nil]);
+    }
+    [self.channel setMethodCallHandler:nil];
+    self.channel = nil;
+}
+
+- (PIOFlutterPendingOperation *)beginOperation:(NSString *)name owner:(PushIOManagerFlutterPlugin *)owner result:(FlutterResult)result matchingArguments:(NSArray *)matchingArguments {
+    @synchronized (self) {
+        BOOL isRegistration = [name isEqualToString:@"registration"];
+        PIOFlutterPendingOperation *tail = isRegistration ? self.queuedRegistrations.lastObject : nil;
+        PIOFlutterPendingOperation *operation = tail ?: self.pendingOperations[name];
+        BOOL startsOperation = operation == nil;
+        BOOL matchesOperation = [matchingArguments isEqual:operation.matchingArguments];
+        BOOL queuesOperation = isRegistration && !startsOperation && !matchesOperation;
+        if (startsOperation || queuesOperation) {
+            operation = [PIOFlutterPendingOperation new];
+            operation.resultsByOwner = [NSMapTable weakToStrongObjectsMapTable];
+            operation.matchingArguments = matchingArguments;
+            if (isRegistration) {
+                int64_t seconds = [PushIOManager sharedInstance].delayRegistration ? 10 : 5;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC),
+                               self.registrationQueue, ^{
+                    FlutterError *error = [FlutterError errorWithCode:@"registration_failed"
+                        message:@"Timed out waiting for iOS registration."
+                        details:@{@"reason": @"callback_timeout"}];
+                    [self finishOperation:operation name:name response:error];
+                });
+            }
+            if (queuesOperation) {
+                [self.queuedRegistrations addObject:operation];
+            } else {
+                self.pendingOperations[name] = operation;
+            }
+        }
+        if (startsOperation || queuesOperation || matchesOperation) {
+            NSMutableArray<FlutterResult> *results = [operation.resultsByOwner objectForKey:owner];
+            if (results == nil) {
+                results = [NSMutableArray new];
+                [operation.resultsByOwner setObject:results forKey:owner];
+            }
+            [results addObject:[result copy]];
+            return startsOperation ? operation : nil;
+        }
+    }
+    result([FlutterError errorWithCode:[name stringByAppendingString:@"_in_progress"] message:@"A native SDK operation is already pending." details:nil]);
+    return nil;
+}
+
+- (void)finishOperation:(PIOFlutterPendingOperation *)operation name:(NSString *)name response:(id)response {
+    NSArray<NSArray<FlutterResult> *> *resultsByOwner;
+    PIOFlutterPendingOperation *nextRegistration = nil;
+    @synchronized (self) {
+        BOOL active = self.pendingOperations[name] == operation;
+        if (active) {
+            [self.pendingOperations removeObjectForKey:name];
+        } else {
+            if (![name isEqualToString:@"registration"] ||
+                [self.queuedRegistrations indexOfObjectIdenticalTo:operation] == NSNotFound) return;
+            [self.queuedRegistrations removeObjectIdenticalTo:operation];
+        }
+        resultsByOwner = operation.resultsByOwner.objectEnumerator.allObjects;
+        [operation.resultsByOwner removeAllObjects];
+        operation.matchingArguments = nil;
+        if (active && [name isEqualToString:@"registration"] && self.queuedRegistrations.count > 0) {
+            nextRegistration = self.queuedRegistrations.firstObject;
+            [self.queuedRegistrations removeObjectAtIndex:0];
+            self.pendingOperations[name] = nextRegistration;
+        }
+    }
+    for (NSArray<FlutterResult> *results in resultsByOwner) {
+        for (FlutterResult result in results) result(response);
+    }
+    if (nextRegistration) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startRegistration:nextRegistration];
+        });
+    }
+}
+
+- (void)broadcastMethod:(NSString *)method arguments:(id)arguments {
+    for (PushIOManagerFlutterPlugin *instance in self.engineInstances.allObjects) {
+        [instance.channel invokeMethod:method arguments:arguments];
+    }
 }
 
 - (void)setup {
@@ -97,6 +241,16 @@ return sharedInstance;
         [self setMessageCenterEnabled:call withResult:result];
     } else if ([@"isMessageCenterEnabled" isEqualToString:call.method]) {
         [self isMessageCenterEnabled:call withResult:result];
+    } else if ([@"trackMessageCenterMessageStatus" isEqualToString:call.method] ||
+               [@"setMCMessageReadStatusEnabled" isEqualToString:call.method] ||
+               [@"isMCMessageReadStatusEnabled" isEqualToString:call.method] ||
+               [@"getMessageCenterUnreadCount" isEqualToString:call.method]) {
+        [self handleMessageReadStatus:call withResult:result];
+    } else if ([@"setInAppMessageVideoAutoPlay" isEqualToString:call.method] ||
+               [@"setInAppMessageVideoAutoDismiss" isEqualToString:call.method] ||
+               [@"getInAppMessageVideoAutoPlayStatus" isEqualToString:call.method] ||
+               [@"getInAppMessageVideoAutoDismissStatus" isEqualToString:call.method]) {
+        [self handleInAppVideoSetting:call withResult:result];
     } else if ([@"fetchMessagesForMessageCenter" isEqualToString:call.method]) {
         [self fetchMessagesForMessageCenter:call withResult:result];
     } else if ([@"fetchRichContentForMessage" isEqualToString:call.method]) {
@@ -151,14 +305,6 @@ return sharedInstance;
         [self onMessageCenterViewVisible:call withResult:result];
     } else if ([@"onMessageCenterViewFinish" isEqualToString:call.method]) {
         [self onMessageCenterViewFinish:call withResult:result];
-    } else if ([@"clearInteractiveNotificationCategories" isEqualToString:call.method]) {
-        [self clearInteractiveNotificationCategories:call withResult:result];
-    } else if ([@"deleteInteractiveNotificationCategory" isEqualToString:call.method]) {
-        [self deleteInteractiveNotificationCategory:call withResult:result];
-    } else if ([@"getInteractiveNotificationCategory" isEqualToString:call.method]) {
-        [self getInteractiveNotificationCategory:call withResult:result];
-    } else if ([@"addInteractiveNotificationCategory" isEqualToString:call.method]) {
-        [self addInteractiveNotificationCategory:call withResult:result];
     } else if ([@"isSDKConfigured" isEqualToString:call.method]) {
         [self isSDKConfigured:call withResult:result];
     } else if ([@"setLoggingEnabled" isEqualToString:call.method]) {
@@ -191,10 +337,6 @@ return sharedInstance;
         [self resetAllData:call withResult:result];
     } else if ([@"isResponsysPush" isEqualToString:call.method]) {
         [self isResponsysPush:call withResult:result];
-    } else if ([@"handleMessage" isEqualToString:call.method]) {
-        [self handleMessage:call withResult:result];
-    } else if ([@"frameworkVersion" isEqualToString:call.method]) {
-        [self frameworkVersion:call withResult:result];
     } else if ([@"getLibVersion" isEqualToString:call.method]) {
         [self getLibVersion:call withResult:result];
     } else if ([@"setInterceptDeepLink" isEqualToString:call.method]) {
@@ -225,10 +367,594 @@ return sharedInstance;
         [self didExitBeaconRegion:call withResult:result];
     } else if ([@"setDeviceToken" isEqualToString:call.method]) {
         [self setDeviceToken:call withResult:result];
+    } else if ([@"getDataContainerModuleID" isEqualToString:call.method]) {
+        [self getDataContainerModuleID:call withResult:result];
+    } else if ([@"getDataContainerConfig" isEqualToString:call.method]) {
+        [self getDataContainerConfig:call withResult:result];
+    } else if ([@"getDataContainerValue" isEqualToString:call.method]) {
+        [self getDataContainerValue:call withResult:result];
+    } else if ([@"putDataContainerValue" isEqualToString:call.method]) {
+        [self putDataContainerValue:call withResult:result];
+    } else if ([@"loadDataContainerFromConfigFile" isEqualToString:call.method]) {
+        [self loadDataContainerFromConfigFile:call withResult:result];
+    } else if ([@"coreCollectorTriggerEvent" isEqualToString:call.method]) {
+        [self coreCollectorTriggerEvent:call withResult:result];
+    } else if ([@"coreCollectorTriggerEventImmediately" isEqualToString:call.method]) {
+        [self coreCollectorTriggerEventImmediately:call withResult:result];
+    } else if ([@"coreCollectorScheduleSend" isEqualToString:call.method]) {
+        [self coreCollectorScheduleSend:call withResult:result];
+    } else if ([@"coreCollectorScheduleSendAll" isEqualToString:call.method]) {
+        [self coreCollectorScheduleSendAll:call withResult:result];
+    } else if ([@"coreCollectorPauseEventTransmission" isEqualToString:call.method]) {
+        [self coreCollectorPauseEventTransmission:call withResult:result];
+    } else if ([@"coreCollectorResumeEventTransmission" isEqualToString:call.method]) {
+        [self coreCollectorResumeEventTransmission:call withResult:result];
+    } else if ([@"coreCollectorIsRunning" isEqualToString:call.method]) {
+        [self coreCollectorIsRunning:call withResult:result];
+    } else if ([@"coreCollectorGetSettingValue" isEqualToString:call.method]) {
+        [self coreCollectorGetSettingValue:call withResult:result];
+    } else if ([@"coreCollectorGetEventsCount" isEqualToString:call.method]) {
+        [self coreCollectorGetEventsCount:call withResult:result];
+    } else if ([@"coreCollectorSetSDKEnabled" isEqualToString:call.method]) {
+        [self coreCollectorSetSDKEnabled:call withResult:result];
+    } else if ([@"coreCollectorIsSDKEnabled" isEqualToString:call.method]) {
+        [self coreCollectorIsSDKEnabled:call withResult:result];
+    } else if ([@"coreCollectorIsAppInForeground" isEqualToString:call.method]) {
+        [self coreCollectorIsAppInForeground:call withResult:result];
+    } else if ([@"coreCollectorIsTaskQueueSuspended" isEqualToString:call.method]) {
+        [self coreCollectorIsTaskQueueSuspended:call withResult:result];
+    } else if ([@"analyticsTriggerApplicationStartEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerApplicationStartEvent:call withResult:result];
+    } else if ([@"analyticsTriggerApplicationEnterBackgroundEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerApplicationEnterBackgroundEvent:call withResult:result];
+    } else if ([@"analyticsTriggerApplicationEnterForegroundEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerApplicationEnterForegroundEvent:call withResult:result];
+    } else if ([@"analyticsTriggerApplicationTerminateEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerApplicationTerminateEvent:call withResult:result];
+    } else if ([@"analyticsTriggerApplicationErrorEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerApplicationErrorEvent:call withResult:result];
+    } else if ([@"analyticsTriggerAdClick" isEqualToString:call.method]) {
+        [self analyticsTriggerAdClick:call withResult:result];
+    } else if ([@"analyticsTriggerConversion" isEqualToString:call.method]) {
+        [self analyticsTriggerConversion:call withResult:result];
+    } else if ([@"analyticsTriggerScreenView" isEqualToString:call.method]) {
+        [self analyticsTriggerScreenView:call withResult:result];
+    } else if ([@"analyticsTriggerContentView" isEqualToString:call.method]) {
+        [self analyticsTriggerContentView:call withResult:result];
+    } else if ([@"analyticsTriggerButtonClick" isEqualToString:call.method]) {
+        [self analyticsTriggerButtonClick:call withResult:result];
+    } else if ([@"analyticsTriggerMediaEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerMediaEvent:call withResult:result];
+    } else if ([@"analyticsTriggerMediaEventWithMeta" isEqualToString:call.method]) {
+        [self analyticsTriggerMediaEventWithMeta:call withResult:result];
+    } else if ([@"analyticsTriggerNotificationEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerNotificationEvent:call withResult:result];
+    } else if ([@"analyticsTriggerAdImpression" isEqualToString:call.method]) {
+        [self analyticsTriggerAdImpression:call withResult:result];
+    } else if ([@"analyticsTriggerSearch" isEqualToString:call.method]) {
+        [self analyticsTriggerSearch:call withResult:result];
+    } else if ([@"analyticsTriggerEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerEvent:call withResult:result];
+    } else if ([@"analyticsTriggerEventImmediately" isEqualToString:call.method]) {
+        [self analyticsTriggerEventImmediately:call withResult:result];
+    } else if ([@"analyticsTriggerProductEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerProductEvent:call withResult:result];
+    } else if ([@"analyticsTriggerProductEventWithMeta" isEqualToString:call.method]) {
+        [self analyticsTriggerProductEventWithMeta:call withResult:result];
+    } else if ([@"analyticsTriggerCartEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerCartEvent:call withResult:result];
+    } else if ([@"analyticsTriggerDragAndDropEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerDragAndDropEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoLoadEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoLoadEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoLoadMetaEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoLoadMetaEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoPlayEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoPlayEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoResumeEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoResumeEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoPauseEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoPauseEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoSeekEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoSeekEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoCompletionEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoCompletionEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoVolumeChangeEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoVolumeChangeEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoQuartileEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoQuartileEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoBeaconEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoBeaconEvent:call withResult:result];
+    } else if ([@"analyticsTriggerVideoErrorEvent" isEqualToString:call.method]) {
+        [self analyticsTriggerVideoErrorEvent:call withResult:result];
+    } else if ([@"analyticsSetUserParameter" isEqualToString:call.method]) {
+        [self analyticsSetUserParameter:call withResult:result];
+    } else if ([@"analyticsSetUserParameters" isEqualToString:call.method]) {
+        [self analyticsSetUserParameters:call withResult:result];
+    } else if ([@"analyticsGetSettingValue" isEqualToString:call.method]) {
+        [self analyticsGetSettingValue:call withResult:result];
+    } else if ([@"analyticsAppendSessionParamsToUrl" isEqualToString:call.method]) {
+        [self analyticsAppendSessionParamsToUrl:call withResult:result];
+    } else if ([@"analyticsAppendSessionParamsToUrlAsync" isEqualToString:call.method]) {
+        [self analyticsAppendSessionParamsToUrlAsync:call withResult:result];
+    } else if ([@"analyticsOpenUrl" isEqualToString:call.method]) {
+        [self analyticsOpenUrl:call withResult:result];
+    } else if ([@"oraLoggerSetLogLevel" isEqualToString:call.method]) {
+        [self oraLoggerSetLogLevel:call withResult:result];
+    }  else if ([@"excludeUserIdFromUBI" isEqualToString:call.method]) {
+        [self excludeUserIdFromUBI:call withResult:result];
+    } else if ([@"setReferences" isEqualToString:call.method]) {
+        [self setReferences:call withResult:result];
+    } else if ([@"setReference" isEqualToString:call.method]) {
+        [self setReference:call withResult:result];
+    } else if ([@"removeReference" isEqualToString:call.method]) {
+        [self removeReference:call withResult:result];
+    } else if ([@"removeAllReferences" isEqualToString:call.method]) {
+        [self removeAllReferences:call withResult:result];
+    } else if ([@"setCurrentActiveReference" isEqualToString:call.method]) {
+        [self setCurrentActiveReference:call withResult:result];
+    } else if ([@"getCurrentActiveReference" isEqualToString:call.method]) {
+        [self getCurrentActiveReference:call withResult:result];
+    } else if ([@"enableFileLogging" isEqualToString:call.method]) {
+        [self enableFileLogging:call withResult:result];
+    } else if ([@"shareSDKLogFile" isEqualToString:call.method]) {
+        [self shareSDKLogFile:call withResult:result];
+    } else if ([@"getDataContainerSettings" isEqualToString:call.method] ||
+               [@"validateDataContainerSetting" isEqualToString:call.method] ||
+               [@"coreCollectorSetSetting" isEqualToString:call.method] ||
+               [@"coreCollectorAddEventListener" isEqualToString:call.method] ||
+               [@"coreCollectorRemoveEventListener" isEqualToString:call.method] ||
+               [@"analyticsTriggerActivityStartEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerFragmentStartEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerActivityResumeEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerFragmentResumeEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerActivityPauseEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerFragmentPauseEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerActivityStopEvent" isEqualToString:call.method] ||
+               [@"analyticsTriggerFragmentStopEvent" isEqualToString:call.method] ||
+               [@"analyticsSetSetting" isEqualToString:call.method] ||
+               [@"analyticsSetSessionInfo" isEqualToString:call.method] ||
+               [@"analyticsEnableORAInWebView" isEqualToString:call.method] ||
+               [@"getExcludeUserIdFromUBI" isEqualToString:call.method]) {
+        result([FlutterError errorWithCode:@"unsupported_operation"
+            message:@"This API has no equivalent public implementation in the bundled iOS SDK." details:call.method]);
     }
      else {
         result(FlutterMethodNotImplemented);
     }
+}
+
+- (void)getDataContainerModuleID:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    ORABaseDataContainer *container = [args[@"container"] isEqualToString:@"core"]
+        ? [ORACoreDataContainer new] : [ORAInfinityDataContainer new];
+    result([container getModuleId]);
+}
+
+- (void)getDataContainerConfig:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments isKindOfClass:[NSDictionary class]] ? call.arguments : nil;
+    id module = args[@"container"];
+    id key = args[@"key"];
+    if (![module isKindOfClass:[NSString class]] ||
+        (![(NSString *)module isEqualToString:@"core"] && ![(NSString *)module isEqualToString:@"infinity"]) ||
+        ![key isKindOfClass:[NSString class]]) {
+        result([FlutterError errorWithCode:@"invalid_argument"
+            message:@"container must be core or infinity and key must be a string." details:nil]);
+        return;
+    }
+
+    @try {
+        ORABaseDataContainer *container = [module isEqualToString:@"core"]
+            ? [ORACoreDataContainer new] : [ORAInfinityDataContainer new];
+        id<PIOFlutterConfigMetadata> setting = (id)[container getConfig:key];
+        if (setting == nil) {
+            result(nil);
+            return;
+        }
+        if (![setting respondsToSelector:@selector(keyName)] ||
+            ![setting respondsToSelector:@selector(keyDescription)] ||
+            ![setting respondsToSelector:@selector(getDefaultValue)]) {
+            result([FlutterError errorWithCode:@"data_container_error"
+                message:@"The SDK configuration object does not expose the required metadata." details:nil]);
+            return;
+        }
+        NSString *keyName = [setting keyName];
+        NSString *keyDescription = [setting keyDescription];
+        NSString *defaultValue = [setting getDefaultValue];
+        if (![keyName isKindOfClass:[NSString class]] ||
+            ![keyDescription isKindOfClass:[NSString class]] ||
+            (defaultValue != nil && ![defaultValue isKindOfClass:[NSString class]])) {
+            result([FlutterError errorWithCode:@"data_container_error"
+                message:@"The SDK returned invalid configuration metadata." details:nil]);
+            return;
+        }
+        result(@{@"keyName": keyName, @"keyDescription": keyDescription,
+            @"configType": [NSNull null], @"defaultValue": defaultValue ?: (id)[NSNull null]});
+    } @catch (NSException *exception) {
+        result([FlutterError errorWithCode:@"data_container_error"
+            message:exception.reason details:exception.name]);
+    }
+}
+
+- (void)getDataContainerValue:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    ORABaseDataContainer *container = [args[@"container"] isEqualToString:@"core"]
+        ? [ORACoreDataContainer new] : [ORAInfinityDataContainer new];
+    ORAConfigSetting *setting = [container getConfig:args[@"key"]];
+    result(setting == nil ? nil : [container getValueForKey:setting]);
+}
+
+- (void)putDataContainerValue:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    ORABaseDataContainer *container = [args[@"container"] isEqualToString:@"core"]
+        ? [ORACoreDataContainer new] : [ORAInfinityDataContainer new];
+    ORAConfigSetting *setting = [container getConfig:args[@"key"]];
+    BOOL saved = setting != nil && [container putValue:args[@"value"] forKey:setting];
+    result(saved ? @YES : @NO);
+}
+
+- (void)loadDataContainerFromConfigFile:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    ORABaseDataContainer *container = [args[@"container"] isEqualToString:@"core"]
+        ? [ORACoreDataContainer new] : [ORAInfinityDataContainer new];
+    [container loadFromConfigFile];
+    result(nil);
+}
+
+- (void)coreCollectorTriggerEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    [[ORACoreDataCollector sharedCollector] triggerEvent:args[@"event"]];
+    result(nil);
+}
+
+- (void)coreCollectorTriggerEventImmediately:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    [[ORACoreDataCollector sharedCollector] triggerEventImmediately:args[@"event"]];
+    result(nil);
+}
+
+- (void)coreCollectorScheduleSend:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[ORACoreDataCollector sharedCollector] scheduleSend];
+    result(nil);
+}
+
+- (void)coreCollectorScheduleSendAll:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[ORACoreDataCollector sharedCollector] scheduleSendAll];
+    result(nil);
+}
+
+- (void)coreCollectorPauseEventTransmission:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[ORACoreDataCollector sharedCollector] pauseEventTransmission];
+    result(nil);
+}
+
+- (void)coreCollectorResumeEventTransmission:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[ORACoreDataCollector sharedCollector] resumeEventTransmission];
+    result(nil);
+}
+
+- (void)coreCollectorIsRunning:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result(@([[ORACoreDataCollector sharedCollector] isRunning]));
+}
+
+- (void)coreCollectorGetSettingValue:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    id value = [[ORACoreDataCollector sharedCollector] valueForConfigKey:args[@"key"]];
+    result(value == nil || value == [NSNull null] ? nil : [value description]);
+}
+
+- (void)coreCollectorGetEventsCount:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result(@([[ORACoreDataCollector sharedCollector] eventsCount]));
+}
+
+- (void)coreCollectorSetSDKEnabled:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    [[ORACoreDataCollector sharedCollector] setSDKEnabled:[args[@"enabled"] boolValue]];
+    result(nil);
+}
+
+- (void)coreCollectorIsSDKEnabled:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result(@([[ORACoreDataCollector sharedCollector] isSDKEnabled]));
+}
+
+- (void)coreCollectorIsAppInForeground:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result(@([[ORACoreDataCollector sharedCollector] isAppInForeground]));
+}
+
+- (void)coreCollectorIsTaskQueueSuspended:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result(@([[ORACoreDataCollector sharedCollector] isTaskQueueSuspended]));
+}
+
+- (void)analyticsTriggerApplicationStartEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForApplication:args[@"applicationName"]
+        startWithCustomParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerApplicationEnterBackgroundEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForApplication:args[@"applicationName"]
+        didEnterBackgroundWithCustomParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerApplicationEnterForegroundEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForApplication:args[@"applicationName"]
+        willEnterForegroundWithCustomParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerApplicationTerminateEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForApplication:args[@"applicationName"]
+        terminateWithCustomParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerApplicationErrorEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForApplication:args[@"applicationName"]
+        withErrorMessage:args[@"errorMessage"] customParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerAdClick:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerAdClick:args[@"adName"] customParam:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerConversion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerConversion:args[@"conversionName"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerScreenView:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerScreenViewWithName:args[@"screenName"] screenId:args[@"screenId"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerContentView:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerContentViewWithName:args[@"contentName"] contentId:args[@"contentId"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerButtonClick:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerButtonClickWithName:args[@"buttonName"] buttonId:args[@"buttonId"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerMediaEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerMediaEvent:args[@"mediaName"] mediaType:args[@"mediaType"] mediaEventType:args[@"mediaEventType"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerMediaEventWithMeta:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSDictionary *media = [args[@"media"] oraValues];
+    result([[ORADataCollector sharedCollector] triggerMediaEvent:media[@"mediaName"] mediaType:media[@"mediaType"]
+        mediaEventType:media[@"mediaEventType"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerNotificationEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForNotification:args[@"notificationMessage"] withCustomParams:args[@"customData"]]);
+}
+
+- (void)analyticsTriggerAdImpression:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerAdImpression:args[@"adNames"] customParam:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerSearch:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerSearch:args[@"searchPhrase"] searchResult:[args[@"searchResult"] intValue] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventWithName:args[@"eventName"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerEventImmediately:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    [[ORADataCollector sharedCollector] triggerEventImmediately:args[@"event"]];
+    result(nil);
+}
+
+- (void)analyticsTriggerProductEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerProductEvent:[args[@"product"] oraProduct] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerProductEventWithMeta:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForProduct:[args[@"productMeta"] oraProductMeta] contentGroup:args[@"contentGroup"] eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerCartEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSMutableArray<ORAProduct *> *products = [NSMutableArray new];
+    for (NSDictionary *product in args[@"products"]) {
+        [products addObject:[product oraProduct]];
+    }
+    result([[ORADataCollector sharedCollector] triggerCartEvent:products invoiceNumber:args[@"invoiceNumber"] customParams:args[@"customParams"]]);
+}
+
+- (void)analyticsTriggerDragAndDropEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForDragAndDrop:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoLoadEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoLoad:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoLoadMetaEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoLoadMeta:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoPlayEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoPlay:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoResumeEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoResume:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoPauseEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoPause:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoSeekEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoSeek:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoCompletionEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoCompletion:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoVolumeChangeEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoVolumeChange:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoQuartileEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoQuartile:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoBeaconEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoBeacon:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsTriggerVideoErrorEvent:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result([[ORADataCollector sharedCollector] triggerEventForVideoError:[args[@"videoMeta"] oraVideoMeta]
+        eventMeta:[args[@"eventMeta"] oraEventMeta]]);
+}
+
+- (void)analyticsSetUserParameter:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result(@([[ORADataCollector sharedCollector] setUserParameter:args[@"value"] forKey:args[@"key"]]));
+}
+
+- (void)analyticsSetUserParameters:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    result(@([[ORADataCollector sharedCollector] setUserParameters:args[@"parameters"]]));
+}
+
+- (void)analyticsGetSettingValue:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    id value = [[ORADataCollector sharedCollector] valueForConfigKey:args[@"key"]];
+    result(value == nil || value == [NSNull null] ? nil : [value description]);
+}
+
+- (void)analyticsAppendSessionParamsToUrl:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSURL *url = [args[@"url"] length] > 0 ? [NSURL URLWithString:args[@"url"]] : nil;
+    if (url == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A valid URL is required." details:nil]);
+        return;
+    }
+    result([[[ORADataCollector sharedCollector] appendSessionParamsToUrl:url] absoluteString]);
+}
+
+- (void)analyticsAppendSessionParamsToUrlAsync:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSURL *url = [args[@"url"] length] > 0 ? [NSURL URLWithString:args[@"url"]] : nil;
+    if (url == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A valid URL is required." details:nil]);
+        return;
+    }
+    result([[[ORADataCollector sharedCollector] appendSessionParamsToUrl:url] absoluteString]);
+}
+
+- (void)analyticsOpenUrl:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSURL *url = [NSURL URLWithString:args[@"url"]];
+    if (url == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A valid URL is required." details:nil]);
+        return;
+    }
+    [[ORADataCollector sharedCollector] openURL:url];
+    result(nil);
+}
+
+- (void)oraLoggerSetLogLevel:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSDictionary *levels = @{@"NONE": @(NSIntegerMax), @"ERROR": @(5), @"WARN": @(4),
+        @"INFO": @(3), @"DEBUG": @(2), @"VERBOSE": @(1)};
+
+    [ORALogger setLogLevel:[levels[args[@"level"]] integerValue]];
+    result(nil);
+}
+
+
+
+- (void)excludeUserIdFromUBI:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[PushIOManager sharedInstance] excludeUserIDForUBI:[call.arguments boolValue]];
+    result(nil);
+}
+
+- (void)setReferences:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSError *error = nil;
+    [[PushIOManager sharedInstance] setReferences:args[@"references"] userId:args[@"userId"] error:&error];
+    [self sendPluginResult:result withResponse:nil andError:error];
+}
+
+- (void)setReference:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSDictionary *args = [call.arguments oraValues];
+    NSError *error = nil;
+    [[PushIOManager sharedInstance] setReference:args[@"reference"] userId:args[@"userId"] error:&error];
+    [self sendPluginResult:result withResponse:nil andError:error];
+}
+
+- (void)removeReference:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSError *error = nil;
+    [[PushIOManager sharedInstance] removeReference:call.arguments error:&error];
+    [self sendPluginResult:result withResponse:nil andError:error];
+}
+
+- (void)removeAllReferences:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSError *error = nil;
+    [[PushIOManager sharedInstance] removeAllReferences:&error];
+    [self sendPluginResult:result withResponse:nil andError:error];
+}
+
+- (void)setCurrentActiveReference:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    NSError *error = nil;
+    [[PushIOManager sharedInstance] setCurrentActiveReference:call.arguments error:&error];
+    [self sendPluginResult:result withResponse:nil andError:error];
+}
+
+- (void)getCurrentActiveReference:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    result([[PushIOManager sharedInstance] getCurrentActiveReference]);
+}
+
+- (void)enableFileLogging:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[PushIOManager sharedInstance] enableFileLogging:[call.arguments boolValue]];
+    result(nil);
+}
+
+- (void)shareSDKLogFile:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [[PushIOManager sharedInstance] shareSDKLogFile];
+    result(nil);
 }
 
 -(void)setDelayRegistration:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -246,27 +972,67 @@ return sharedInstance;
     result(@(isDelayRegistration));
 }
 
+- (NSArray *)registrationConfiguration {
+    PushIOManager *sdk = [PushIOManager sharedInstance];
+    return @[[[sdk getAPIKey] copy] ?: (id)NSNull.null, [[sdk getAccountToken] copy] ?: (id)NSNull.null];
+}
+
 - (void)registerApp:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
-    
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSError *regError = nil;
-        BOOL useLocation = (BOOL) call.arguments;
-        [[PushIOManager sharedInstance] registerApp:&regError useLocation:useLocation completionHandler:^(NSError *error, NSString *response) {
-            [self sendPluginResult:result withResponse:response andError:error];
-        }];
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    NSArray *matchingArguments = @[@([call.arguments boolValue]), [shared registrationConfiguration]];
+    PIOFlutterPendingOperation *operation = [shared beginOperation:@"registration" owner:self result:result matchingArguments:matchingArguments];
+    if (operation) [shared startRegistration:operation];
+}
+
+- (void)startRegistration:(PIOFlutterPendingOperation *)operation {
+    dispatch_async(self.registrationQueue, ^{
+        @synchronized (self) {
+            if (operation.resultsByOwner.count == 0) {
+                [self finishOperation:operation name:@"registration" response:nil];
+                return;
+            }
+        }
+        @try {
+            if (![operation.matchingArguments.lastObject isEqual:[self registrationConfiguration]]) {
+                [self finishOperation:operation name:@"registration" response:[FlutterError errorWithCode:@"registration_configuration_changed" message:@"The SDK configuration changed before registration started." details:nil]];
+                return;
+            }
+            BOOL useLocation = [operation.matchingArguments.firstObject boolValue];
+            PushIOManager *sdk = [PushIOManager sharedInstance];
+            NSError *regError = nil;
+            void (^completion)(NSError *, NSString *) = ^(NSError *error, NSString *response) {
+                [self finishOperation:operation name:@"registration" response:error ? [self flutterError:error] : response];
+            };
+            BOOL stored = [sdk registerApp:&regError useLocation:useLocation completionHandler:completion];
+            @synchronized (self) {
+                operation.waitingForAPNs = stored && !operation.receivedAPNsToken && !sdk.registrationStored;
+            }
+            if (!stored) {
+                id error = regError ? [self flutterError:regError] : [FlutterError errorWithCode:@"registration_failed" message:@"App registration could not start." details:nil];
+                [self finishOperation:operation name:@"registration" response:error];
+            }
+        } @catch (NSException *exception) {
+            [self finishOperation:operation name:@"registration" response:[FlutterError errorWithCode:@"registration_failed" message:exception.reason details:nil]];
+        }
     });
 }
 
-- (void)registerForAllRemoteNotificationTypes:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
-    dispatch_async(dispatch_get_main_queue(), ^(void) {
-        [[PushIOManager sharedInstance] registerForAllRemoteNotificationTypes:^(NSError *error, NSString *response) {
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                [self sendPluginResult:result withResponse:response andError:error];
-            });
+- (void)requestNotificationAuthorizations:(UNAuthorizationOptions)options categories:(NSArray *)categories result:(FlutterResult)result {
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    NSArray *matchingArguments = categories == nil ? @[@(options)] : nil;
+    PIOFlutterPendingOperation *operation = [shared beginOperation:@"authorization" owner:self result:result matchingArguments:matchingArguments];
+    if (operation == nil) return;
+    @try {
+        [[PushIOManager sharedInstance] registerForNotificationAuthorizations:options categories:categories completionHandler:^(NSError *error, NSString *response) {
+            [shared finishOperation:operation name:@"authorization" response:error ? [shared flutterError:error] : response];
         }];
-    });
+    } @catch (NSException *exception) {
+        [shared finishOperation:operation name:@"authorization" response:[FlutterError errorWithCode:@"authorization_failed" message:exception.reason details:nil]];
+    }
+}
+
+- (void)registerForAllRemoteNotificationTypes:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+    [self requestNotificationAuthorizations:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound | UNAuthorizationOptionCarPlay categories:nil result:result];
 }
 
 - (void)registerForAllRemoteNotificationTypesWithCategories:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -274,10 +1040,12 @@ return sharedInstance;
     if (categories == (id)[NSNull null]) {
         categories = nil;
     }
-    [[PushIOManager sharedInstance] registerForAllRemoteNotificationTypesWithCategories:[categories notificationCategoryArray] completionHandler:^(NSError *error, NSString *response) {
-        [self sendPluginResult:result withResponse:response andError:error];
-        
-    }];
+    NSArray *nativeCategories = [categories isKindOfClass:[NSArray class]] ? [categories notificationCategoryArray] : nil;
+    if (categories != nil && nativeCategories == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Notification categories and buttons require nonempty identifiers, labels, and actions." details:nil]);
+        return;
+    }
+    [self requestNotificationAuthorizations:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound | UNAuthorizationOptionCarPlay categories:nativeCategories result:result];
 }
 
 
@@ -287,9 +1055,9 @@ return sharedInstance;
     if (userId == (id)[NSNull null]) {
         userId = nil;
     }
-    NSLog(@"setting user id %@", userId);
     [[PushIOManager sharedInstance] registerUserID:userId];
-    if([userId isEqualToString:[[PushIOManager sharedInstance] getUserID]]) {
+    NSString *registeredUserId = [[PushIOManager sharedInstance] getUserID];
+    if (userId == registeredUserId || [userId isEqualToString:registeredUserId]) {
         [self sendPluginResult:result withResponse:nil andError:nil];
     } else {
         NSError *error = [NSError errorWithDomain:@"PIOUserIDError" code:1001 userInfo:@{NSLocalizedDescriptionKey: NSLocalizedString(@"Failed to register UserID", nil)}];
@@ -311,9 +1079,12 @@ return sharedInstance;
         categories = nil;
     }
 
-    [[PushIOManager sharedInstance] registerForNotificationAuthorizations:authOptions categories:[categories notificationCategoryArray] completionHandler:^(NSError *error, NSString *response) {
-        [self sendPluginResult:result withResponse:response andError:error];
-    }];
+    NSArray *nativeCategories = [categories isKindOfClass:[NSArray class]] ? [categories notificationCategoryArray] : nil;
+    if (categories != nil && nativeCategories == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Notification categories and buttons require nonempty identifiers, labels, and actions." details:nil]);
+        return;
+    }
+    [self requestNotificationAuthorizations:authOptions categories:nativeCategories result:result];
 }
 
 - (void)setLogLevel:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -332,64 +1103,17 @@ return sharedInstance;
         filename = nil;
     }
 
-    NSLog(@"configureWithFilename %@", filename);
     [[PushIOManager sharedInstance] configureWithFileName:filename completionHandler:^(NSError *error, NSString *response) {
         [self sendPluginResult:result withResponse:response andError:error];
     }];
 }
 
 
-- (void)configureAndRegister:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    NSString* filename = call.arguments[@"filename"];
-    if (filename == (id)[NSNull null]) {
-        filename = nil;
-    }
-    
-    BOOL useLocation = call.arguments[@"userLocation"];
 
-
-    NSLog(@"configureWithFilename %@", filename);
-    [[PushIOManager sharedInstance] configureWithFileName:filename completionHandler:^(NSError *configError, NSString *response) {
-        if(configError != nil) {
-            NSLog(@"Unable to configure SDK, reason: %@", configError.description);
-            [self sendPluginResult:result withResponse:response andError:configError];
-
-            return;
-        }
-                
-        //5. Register with APNS and request for push permissions
-        [[PushIOManager sharedInstance] registerForAllRemoteNotificationTypes:^(NSError *error, NSString *deviceToken) {
-            if (nil == error) {
-
-                //Configure other SDK APIs here, if needed eg: [[PushIOManager sharedInstance] registerUserID:@"A1B2C3D4"];
-                
-                //6. Register application with Responsys server. This API is responsible to send registration signal to Responsys server. This API sends all the values configured on SDK to server.
-                NSError *regTrackError = nil;
-                [[PushIOManager sharedInstance] registerApp:&regTrackError useLocation:useLocation completionHandler:^(NSError *regAppError, NSString *response) {
-                    if (nil == regAppError) {
-                        NSLog(@"Application registered successfully!");
-                    } else {
-                        NSLog(@"Unable to register application, reason: %@", regAppError.description);
-                    }
-                    [self sendPluginResult:result withResponse:deviceToken andError:regAppError];
-                }];
-                if (nil == regTrackError) {
-                    NSLog(@"Registration locally stored successfully.");
-                } else {
-                    NSLog(@"Unable to store registration, reason: %@", regTrackError.description);
-                }
-            } else {
-                [self sendPluginResult:result withResponse:deviceToken andError:error];
-
-            }
-        }];
-    }];
-}
                                         
 -(void)unregisterApp:(FlutterMethodCall *)call withResult:(FlutterResult)result {
 
   [[PushIOManager sharedInstance] unregisterApp:nil completionHandler:^(NSError *error, NSString *response) {
-    NSLog(@"React unregisterApp %@",(response ?: @"success"));
     [self sendPluginResult:result withResponse:response andError:error];
   }];
 }
@@ -403,6 +1127,20 @@ return sharedInstance;
   NSDictionary *properties = call.arguments[@"properties"];
     if (properties == (id)[NSNull null]) {
         properties = nil;
+    }
+    
+    switch (metric) {
+        case PUSHIO_ENGAGEMENT_METRIC_LAUNCH:
+        case PUSHIO_ENGAGEMENT_METRIC_ACTIVE_SESSION:
+        case PUSHIO_ENGAGEMENT_METRIC_INAPP_PURCHASE:
+        case PUSHIO_ENGAGEMENT_METRIC_PREMIUM_CONTENT:
+        case PUSHIO_ENGAGEMENT_METRIC_SOCIAL:
+        case PUSHIO_ENGAGEMENT_METRIC_OTHER:
+        case PUSHIO_ENGAGEMENT_METRIC_PURCHASE:
+            break;
+        default:
+            result([FlutterError errorWithCode:@"invalid_metric" message:@"Engagement metric is not supported on iOS" details:nil]);
+            return;
     }
 
   [[PushIOManager sharedInstance] trackEngagementMetric:(int)metric withProperties:properties completionHandler:^(NSError *error, NSString *response) {
@@ -432,38 +1170,131 @@ return sharedInstance;
     result(@(isMessageCenterEnable));
 }
 
+- (BOOL)isBooleanArgument:(id)value {
+    return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+- (void)handleMessageReadStatus:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    PushIOManager *sdk = [PushIOManager sharedInstance];
+    if ([call.method isEqualToString:@"isMCMessageReadStatusEnabled"]) {
+        result(@([sdk isMCMessageReadStatusEnabled]));
+        return;
+    }
+    if ([call.method isEqualToString:@"getMessageCenterUnreadCount"]) {
+        NSString *center = call.arguments;
+        if (![center isKindOfClass:NSString.class] || center.length == 0) {
+            result([FlutterError errorWithCode:@"invalid_argument" message:@"A nonempty message center name is required." details:nil]);
+            return;
+        }
+        NSInteger count = [sdk getMessageCenterUnreadCount:center];
+        if (count < 0) {
+            result([FlutterError errorWithCode:@"unread_count_error" message:@"Unable to retrieve the unread count." details:nil]);
+        } else {
+            result(@(count));
+        }
+        return;
+    }
+    if ([call.method isEqualToString:@"setMCMessageReadStatusEnabled"]) {
+        if (![self isBooleanArgument:call.arguments]) {
+            result([FlutterError errorWithCode:@"invalid_argument" message:@"A Boolean setting is required." details:nil]);
+            return;
+        }
+        [sdk setMCMessageReadStatusEnabled:[call.arguments boolValue]];
+        result(nil);
+        return;
+    }
+    NSDictionary *args = [call.arguments isKindOfClass:NSDictionary.class] ? call.arguments : nil;
+    NSString *messageID = args[@"messageID"];
+    NSNumber *status = args[@"status"];
+    if (![messageID isKindOfClass:NSString.class] || messageID.length == 0 || ![self isBooleanArgument:status]) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A message ID and Boolean read status are required." details:nil]);
+        return;
+    }
+    if (![sdk isMCMessageReadStatusEnabled]) {
+        result([FlutterError errorWithCode:@"feature_disabled" message:@"Enable Message Center read status before tracking it." details:nil]);
+        return;
+    }
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    NSString *name = @"message_status";
+    PIOFlutterPendingOperation *operation = [shared beginOperation:name owner:self result:result matchingArguments:nil];
+    if (!operation) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [shared finishOperation:operation name:name response:[FlutterError errorWithCode:@"callback_timeout"
+            message:@"The SDK did not confirm the message read status." details:nil]];
+    });
+    [sdk trackMessageCenterMessageStatus:messageID readStatus:status.boolValue CompletionHandler:^(NSError *error, NSString *response) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shared finishOperation:operation name:name response:error ? [shared flutterError:error] : nil];
+        });
+    }];
+#else
+    result([FlutterError errorWithCode:@"unsupported_operation" message:@"Message read status requires CXMobileSDK." details:call.method]);
+#endif
+}
+
+- (void)handleInAppVideoSetting:(FlutterMethodCall *)call withResult:(FlutterResult)result {
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    PushIOManager *sdk = [PushIOManager sharedInstance];
+    if ([call.method isEqualToString:@"getInAppMessageVideoAutoPlayStatus"]) {
+        result(@([sdk getInAppMessageVideoAutoPlayStatus]));
+    } else if ([call.method isEqualToString:@"getInAppMessageVideoAutoDismissStatus"]) {
+        result(@([sdk getInAppMessageVideoAutoDismissStatus]));
+    } else if (![self isBooleanArgument:call.arguments]) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"A Boolean setting is required." details:nil]);
+    } else {
+        BOOL enabled = [call.arguments boolValue];
+        BOOL configured = [call.method isEqualToString:@"setInAppMessageVideoAutoPlay"]
+            ? [sdk setInAppMessageVideoAutoPlay:enabled] : [sdk setInAppMessageVideoAutoDismiss:enabled];
+        result(configured == enabled ? nil : [FlutterError errorWithCode:@"video_setting_error"
+            message:@"The SDK did not apply the in-app video setting." details:call.method]);
+    }
+#else
+    result([FlutterError errorWithCode:@"unsupported_operation" message:@"In-app video controls require CXMobileSDK." details:call.method]);
+#endif
+}
+
 -(void)fetchMessagesForMessageCenter:(FlutterMethodCall *)call withResult:(FlutterResult)result {
     NSString* messageCenter = call.arguments;
     if (messageCenter == (id)[NSNull null]) {
         messageCenter = nil;
     }
 
-    NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
-    responseDictionary[@"messageCenter"] = messageCenter;
-
     [[PushIOManager sharedInstance] fetchMessagesForMessageCenter:messageCenter CompletionHandler:^(NSError *error, NSArray *messages) {
+        if (error) {
+            result([self flutterError:error]);
+            return;
+        }
         result([messages messageDictionary]);
     }];
 }
 
 
 -(void)fetchRichContentForMessage:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    NSString* messageID = call.arguments;
-    if (messageID == (id)[NSNull null]) {
-        messageID = nil;
+    NSString *messageID = call.arguments;
+    if (![messageID isKindOfClass:NSString.class] || messageID.length == 0) {
+        result([FlutterError errorWithCode:@"invalid_message_id" message:@"A nonempty message ID is required." details:nil]);
+        return;
     }
-
-  [[PushIOManager sharedInstance] fetchRichContentForMessage:messageID CompletionHandler:^(NSError *error, NSString *messageID, NSString *richContent) {
-      
-      if (error) {
-          result([self flutterError:error]);
-          return;
-      }
-      NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
-      responseDictionary[@"richContent"] = richContent;
-      responseDictionary[@"messageID"] = messageID;
-      result(responseDictionary);
-  }];
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    PIOFlutterPendingOperation *operation = [shared beginOperation:@"rich_content" owner:self result:result matchingArguments:nil];
+    if (operation == nil) return;
+    @try {
+        [[PushIOManager sharedInstance] fetchRichContentForMessage:messageID CompletionHandler:^(NSError *error, NSString *responseID, NSString *richContent) {
+            if (responseID != nil && ![responseID isEqualToString:messageID]) return;
+            id response;
+            if (error) {
+                response = [shared flutterError:error];
+            } else {
+                NSMutableDictionary *content = [NSMutableDictionary dictionaryWithObject:messageID forKey:@"messageID"];
+                content[@"richContent"] = richContent;
+                response = content;
+            }
+            [shared finishOperation:operation name:@"rich_content" response:response];
+        }];
+    } @catch (NSException *exception) {
+        [shared finishOperation:operation name:@"rich_content" response:[FlutterError errorWithCode:@"rich_content_failed" message:exception.reason details:nil]];
+    }
 }
 
 -(void)setInAppFetchEnabled:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -550,7 +1381,12 @@ return sharedInstance;
         event = nil;
     }
 
-    [[PushIOManager sharedInstance] trackConversionEvent:[event conversionEvent] completionHandler:^(NSError *error, NSString *response) {
+    PIOConversionEvent *conversionEvent = [event isKindOfClass:[NSDictionary class]] ? [event conversionEvent] : nil;
+    if (conversionEvent == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Provide an orderId, numeric orderTotal and conversionType, and valid optional conversion fields." details:nil]);
+        return;
+    }
+    [[PushIOManager sharedInstance] trackConversionEvent:conversionEvent completionHandler:^(NSError *error, NSString *response) {
         [self sendPluginResult:result withResponse:response andError:error];
 
     }];
@@ -590,8 +1426,12 @@ return sharedInstance;
     }
 
 
-  [[PushIOManager sharedInstance] setBoolPreference:[value boolValue] forKey:key];
-    [self sendPluginResult:result withResponse:nil andError:nil];
+    if ([[PushIOManager sharedInstance] setBoolPreference:[value boolValue] forKey:key]) {
+        [self sendPluginResult:result withResponse:nil andError:nil];
+    } else {
+        NSError *error = [NSError errorWithDomain:@"PIOPreferenceError" code:1001 userInfo:@{NSLocalizedDescriptionKey: @"Unable to save Boolean preference. Declare the preference before setting its value."}];
+        [self sendPluginResult:result withResponse:nil andError:error];
+    }
 }
 
 -(void)setStringPreference:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -652,9 +1492,9 @@ return sharedInstance;
 
 -(void)clearAllPreferences:(FlutterMethodCall *)call withResult:(FlutterResult)result {
     [[PushIOManager sharedInstance] clearAllPreferences];
-    
+
     NSArray *allPrefrences = [[PushIOManager sharedInstance] getPreferences];
-    
+
     if(allPrefrences == nil || allPrefrences.count == 0) {
         [self sendPluginResult:result withResponse:nil andError:nil];
     } else {
@@ -737,19 +1577,6 @@ return sharedInstance;
     [self sendPluginResult:result withResponse:nil andError:nil];
 }
 
--(void)clearInteractiveNotificationCategories:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    [self sendPluginResult:result withResponse:nil andError:nil];
-}
-
--(void)deleteInteractiveNotificationCategory:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    [self sendPluginResult:result withResponse:nil andError:nil];
-}
--(void)getInteractiveNotificationCategory:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    [self sendPluginResult:result withResponse:nil andError:nil];
-}
--(void)addInteractiveNotificationCategory:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    [self sendPluginResult:result withResponse:nil andError:nil];
-}
                                          
                                              
 
@@ -862,9 +1689,6 @@ return sharedInstance;
 }
 
 
--(void)handleMessage:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    [self sendPluginResult:result withResponse:nil andError:nil];
-}
 
 
 -(void)getLibVersion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
@@ -896,8 +1720,11 @@ return sharedInstance;
     NSError *error = notification.userInfo[PIOErrorResolveWebURL];
     resolvedURLInfo[@"error"] = error.description;
 
+    NSArray<PushIOManagerFlutterPlugin *> *recipients = self.engineInstances.allObjects;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.channel invokeMethod:@"setIAMUrlResolveLinkHandler" arguments:resolvedURLInfo];
+        for (PushIOManagerFlutterPlugin *instance in recipients) {
+            [instance.channel invokeMethod:@"setIAMUrlResolveLinkHandler" arguments:resolvedURLInfo];
+        }
     });
 }
 
@@ -909,7 +1736,7 @@ return sharedInstance;
     }
 
     if ([value boolValue] == YES) {
-        [[PushIOManager sharedInstance] setDeeplinkDelegate:self];
+        [[PushIOManager sharedInstance] setDeeplinkDelegate:[PushIOManagerFlutterPlugin sharedInstance]];
         [[NSUserDefaults standardUserDefaults] setBool:true forKey:@"PIODeeplinkHandler"];
 
     } else {
@@ -927,8 +1754,8 @@ return sharedInstance;
     }
 
     BOOL isDeepLinkHandlerSet =  [[NSUserDefaults standardUserDefaults] boolForKey:@"PIODeeplinkHandler"];
-    if(isDeepLinkHandlerSet) {
-        [self.channel invokeMethod:@"setNotificationDeepLinkHandler" arguments:[url absoluteString]];
+    if(isDeepLinkHandlerSet && self.engineInstances.allObjects.count > 0) {
+        [self broadcastMethod:@"setNotificationDeepLinkHandler" arguments:[url absoluteString]];
         return YES;
     }else{
         return NO;
@@ -960,9 +1787,9 @@ return sharedInstance;
     if (customCloseBluttonInfo == (id)[NSNull null]) {
         customCloseBluttonInfo = nil;
     }
-    UIButton *closeButton = [customCloseBluttonInfo customCloseButton];
+    UIButton *closeButton = [customCloseBluttonInfo isKindOfClass:[NSDictionary class]] ? [customCloseBluttonInfo customCloseButton] : nil;
     if(closeButton == nil){
-        result([FlutterError errorWithCode:[NSString stringWithFormat:@"%i", (int)00] message:@"Provide valid title or button name to create custom close button for InApp messages." details:nil]);
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Provide a title or existing image, positive finite dimensions, and valid hexadecimal colors for the close button." details:nil]);
         return;
     }
     
@@ -980,24 +1807,40 @@ return sharedInstance;
 
 - (void)application:(UIApplication*)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData*)deviceToken {
     if ([UNUserNotificationCenter currentNotificationCenter].delegate == nil) {
-        [UNUserNotificationCenter currentNotificationCenter].delegate = self;
+        [UNUserNotificationCenter currentNotificationCenter].delegate = [PushIOManagerFlutterPlugin sharedInstance];
     }
-    const unsigned *tokenBytes = [deviceToken bytes];
-    NSString *token = [NSString stringWithFormat:@"%08x%08x%08x%08x%08x%08x%08x%08x",
-                       ntohl(tokenBytes[0]), ntohl(tokenBytes[1]), ntohl(tokenBytes[2]),
-                       ntohl(tokenBytes[3]), ntohl(tokenBytes[4]), ntohl(tokenBytes[5]),
-                       ntohl(tokenBytes[6]), ntohl(tokenBytes[7])];
-    NSLog(@"didRegisterForRemoteNotificationsWithDeviceToken %@",token);
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
+    @synchronized (shared) {
+        PIOFlutterPendingOperation *registration = shared.pendingOperations[@"registration"];
+        registration.receivedAPNsToken = YES;
+        registration.waitingForAPNs = NO;
+    }
     [[PushIOManager sharedInstance] didRegisterForRemoteNotificationsWithDeviceToken:deviceToken];
 }
 
 - (void)application:(UIApplication*)application didFailToRegisterForRemoteNotificationsWithError:(NSError*)error {
+    PushIOManagerFlutterPlugin *shared = [PushIOManagerFlutterPlugin sharedInstance];
     [[PushIOManager sharedInstance] didFailToRegisterForRemoteNotificationsWithError:error];
+    PIOFlutterPendingOperation *authorization, *registration;
+    @synchronized (shared) {
+        authorization = shared.pendingOperations[@"authorization"];
+        registration = shared.pendingOperations[@"registration"];
+    }
+    if (authorization) [shared finishOperation:authorization name:@"authorization" response:[shared flutterError:error]];
+    if (registration) {
+        dispatch_async(shared.registrationQueue, ^{
+            BOOL waitingForAPNs;
+            @synchronized (shared) { waitingForAPNs = registration.waitingForAPNs && ![PushIOManager sharedInstance].registrationStored; }
+            if (waitingForAPNs) [shared finishOperation:registration name:@"registration" response:[shared flutterError:error]];
+        });
+    }
 }
 
 - (BOOL)application:(UIApplication *)application didReceiveRemoteNotification:(NSDictionary *)userInfo fetchCompletionHandler:(void (^)(UIBackgroundFetchResult result))completionHandler
 {
-    NSLog(@"Received remote notification: %@", userInfo);
+    if (![[PushIOManager sharedInstance] isResponsysPayload:userInfo]) {
+        return NO;
+    }
     [[PushIOManager sharedInstance] didReceiveRemoteNotification:userInfo
                                            fetchCompletionResult:UIBackgroundFetchResultNewData fetchCompletionHandler:completionHandler];
     return YES;
@@ -1005,51 +1848,64 @@ return sharedInstance;
 
 //iOS 10
 -(void) userNotificationCenter:(UNUserNotificationCenter *)center
-didReceiveNotificationResponse:(UNNotificationResponse *)response
-         withCompletionHandler:(void (^)(void))completionHandler{
-    NSLog( @"Handle push from background or closed" );
-    [[PushIOManager sharedInstance] userNotificationCenter:center didReceiveNotificationResponse:response
-                                     withCompletionHandler:completionHandler];
+ didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    if (![[PushIOManager sharedInstance] isResponsysPayload:response.notification.request.content.userInfo]) {
+        if (center.delegate == self) completionHandler();
+        return;
+    }
+    [[PushIOManager sharedInstance] userNotificationCenter:center didReceiveNotificationResponse:response withCompletionHandler:completionHandler];
 }
 
 -(void) userNotificationCenter:(UNUserNotificationCenter *)center
        willPresentNotification:(UNNotification *)notification
-         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler{
-    NSLog(@"Received remote notification: %@", notification.request.content.userInfo);
-    [[PushIOManager sharedInstance] userNotificationCenter:center willPresentNotification:notification
-                                     withCompletionHandler:completionHandler];
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
+    if (![[PushIOManager sharedInstance] isResponsysPayload:notification.request.content.userInfo]) {
+        if (center.delegate == self) completionHandler(UNNotificationPresentationOptionNone);
+        return;
+    }
+    [[PushIOManager sharedInstance] userNotificationCenter:center willPresentNotification:notification withCompletionHandler:completionHandler];
 }
 
 
 - (BOOL)application:(UIApplication *)application continueUserActivity:(NSUserActivity *)userActivity restorationHandler:(void (^)(NSArray *))restorationHandler {
-    [[PushIOManager sharedInstance] continueUserActivity:userActivity restorationHandler:restorationHandler];
-    return YES;
+    if (![userActivity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb] || userActivity.webpageURL == nil) {
+        return NO;
+    }
+    return [[PushIOManager sharedInstance] openURL:userActivity.webpageURL options:@{}];
 }
 
 
 - (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey,id> *)options {
-
-    BOOL isDeepLinkHandlerSet =  [[NSUserDefaults standardUserDefaults] boolForKey:@"PIODeeplinkHandler"];
-    if(isDeepLinkHandlerSet) {
-        [[PushIOManager sharedInstance] openURL:url options:options];
-        return YES;
-    }else{
-        return NO;
-    }
+    return url != nil && [[PushIOManager sharedInstance] openURL:url options:options];
 }
 
 -(BOOL)scene:(UIScene *)scene openURLContexts: (NSSet<UIOpenURLContext *>*)openURLContexts  API_AVAILABLE(ios(13.0)){
-     return [[PushIOManager sharedInstance] openURLContexts:openURLContexts];
+    BOOL handled = openURLContexts.count > 0;
+    for (UIOpenURLContext *context in openURLContexts) {
+        if (![self application:nil openURL:context.URL options:@{}]) {
+            handled = NO;
+        }
+    }
+    return handled;
 }
 
 -(BOOL)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions API_AVAILABLE(ios(13.0)){
-    [[PushIOManager sharedInstance] willConnectToSession:session options:connectionOptions];
-    return true;
+    // The SDK's void scene hook cannot report whether it consumed the launch options.
+    BOOL handled = connectionOptions.URLContexts.count > 0 || connectionOptions.userActivities.count > 0;
+    if (connectionOptions.URLContexts.count > 0 && ![self scene:scene openURLContexts:connectionOptions.URLContexts]) {
+        handled = NO;
+    }
+    for (NSUserActivity *activity in connectionOptions.userActivities) {
+        if (![self application:nil continueUserActivity:activity restorationHandler:nil]) {
+            handled = NO;
+        }
+    }
+    return handled;
 }
 
 -(BOOL)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity API_AVAILABLE(ios(13.0)){
-    [[PushIOManager sharedInstance] continueUserActivity:userActivity restorationHandler:nil];
-    return YES;
+    return [self application:nil continueUserActivity:userActivity restorationHandler:nil];
 }
 
 - (BOOL)application:(UIApplication*)application
@@ -1071,7 +1927,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         value = nil;
     }
     
-    [[PushIOManager sharedInstance] setInAppMessageBannerHeight:[value floatValue]];
+    if (![[PushIOManager sharedInstance] setInAppMessageBannerHeight:[value floatValue]]) {
+        result([FlutterError errorWithCode:@"invalid_banner_height" message:@"Banner height must be between 100 and 200." details:nil]);
+        return;
+    }
     [self sendPluginResult:result withResponse:nil andError:nil];
 }
 
@@ -1102,92 +1961,108 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 
     if (messageCenters != nil && messageCenters.count > 0){
         NSString *mcString =  [messageCenters componentsJoinedByString:@","];
-        [self.channel invokeMethod:@"onMessageCenterUpdate" arguments:mcString];
+        [self broadcastMethod:@"onMessageCenterUpdate" arguments:mcString];
     }
 }
 
 -(void)didEnterGeoRegion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
+
     id value = call.arguments;
     if (value == (id)[NSNull null]) {
         value = nil;
     }
-    PIOGeoRegion *region = [(NSDictionary *)value geoRegion];
-    
+    PIOGeoRegion *region = [value isKindOfClass:[NSDictionary class]] ? [value geoRegion] : nil;
+    if (region == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Region numeric fields must be numbers and extra must be a map." details:nil]);
+        return;
+    }
+
     [[PushIOManager sharedInstance] didEnterGeoRegion:region completionHandler:^(NSError * _Nullable error, NSString * _Nullable response) {
         if(error == nil) {
-            
+
             NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
             responseDictionary[@"regionType"] = @"GEOFENCE_ENTRY";
             responseDictionary[@"regionID"] = region.geofenceId;
-            
+
             result(responseDictionary);
-            
+
         } else {
             [self sendPluginResult:result withResponse:region.geofenceId andError:error];
         }
-        
-        
+
+
     }];
 }
 
 -(void)didExitGeoRegion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
+
     id value = call.arguments;
     if (value == (id)[NSNull null]) {
         value = nil;
     }
-    PIOGeoRegion *region = [(NSDictionary *)value geoRegion];
-    
+    PIOGeoRegion *region = [value isKindOfClass:[NSDictionary class]] ? [value geoRegion] : nil;
+    if (region == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Region numeric fields must be numbers and extra must be a map." details:nil]);
+        return;
+    }
+
     [[PushIOManager sharedInstance] didExitGeoRegion:region completionHandler:^(NSError * _Nullable error, NSString * _Nullable response) {
-        
+
         if(error == nil) {
             NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
             responseDictionary[@"regionType"] = @"GEOFENCE_EXIT";
             responseDictionary[@"regionID"] = region.geofenceId;
             result(responseDictionary);
         } else {
-            
+
             [self sendPluginResult:result withResponse:region.geofenceId andError:error];
         }
-        
+
     }];
 }
 
 -(void)didEnterBeaconRegion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
+
     id value = call.arguments;
     if (value == (id)[NSNull null]) {
         value = nil;
     }
-    PIOBeaconRegion* region = [(NSDictionary *)value beaconRegion];
-    
-    
-    
+    PIOBeaconRegion* region = [value isKindOfClass:[NSDictionary class]] ? [value beaconRegion] : nil;
+    if (region == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Region numeric fields must be numbers and extra must be a map." details:nil]);
+        return;
+    }
+
+
+
     [[PushIOManager sharedInstance] didEnterBeaconRegion:region completionHandler:^(NSError * _Nullable error, NSString * _Nullable response) {
         if(error == nil) {
-            
+
             NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
             responseDictionary[@"regionType"] = @"BEACON_ENTRY";
             responseDictionary[@"regionID"] = region.beaconId;
             result(responseDictionary);
-            
+
         } else {
             [self sendPluginResult:result withResponse:region.beaconId andError:error];
         }
-        
+
     }];
 }
 
 
 -(void)didExitBeaconRegion:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    
+
     id value = call.arguments;
     if (value == (id)[NSNull null]) {
         value = nil;
     }
-    PIOBeaconRegion* region = [(NSDictionary *)value beaconRegion];
-    
+    PIOBeaconRegion* region = [value isKindOfClass:[NSDictionary class]] ? [value beaconRegion] : nil;
+    if (region == nil) {
+        result([FlutterError errorWithCode:@"invalid_argument" message:@"Region numeric fields must be numbers and extra must be a map." details:nil]);
+        return;
+    }
+
     [[PushIOManager sharedInstance] didExitBeaconRegion:region completionHandler:^(NSError * _Nullable error, NSString * _Nullable response) {
         if(error == nil) {
             NSMutableDictionary *responseDictionary = [NSMutableDictionary dictionary];
@@ -1197,22 +2072,28 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         }  else {
             [self sendPluginResult:result withResponse:region.beaconId andError:error];
         }
-        
+
     }];
 }
 
 -(void)setDeviceToken:(FlutterMethodCall *)call withResult:(FlutterResult)result {
-    id value = call.arguments;
-    if (value == (id)[NSNull null]) {
-        value = nil;
+    NSString *deviceToken = call.arguments;
+    NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet];
+    if (![deviceToken isKindOfClass:[NSString class]] || deviceToken.length == 0 ||
+        deviceToken.length % 2 != 0 || [deviceToken rangeOfCharacterFromSet:nonHex].location != NSNotFound) {
+        result([FlutterError errorWithCode:@"invalid_device_token" message:@"The APNs device token must be a nonempty hexadecimal string with an even number of characters." details:nil]);
+        return;
     }
-    NSString *deviceToken = value; 
-    if(deviceToken != nil) {
-        [[PushIOManager sharedInstance] didRegisterForRemoteNotificationsWithDeviceToken:deviceToken];
-        [self sendPluginResult:result withResponse:nil andError:nil];
-    } else {
-        [self sendPluginResult:result withResponse:nil andError:nil];
+
+    NSMutableData *tokenData = [NSMutableData dataWithCapacity:deviceToken.length / 2];
+    for (NSUInteger index = 0; index < deviceToken.length; index += 2) {
+        unsigned int byte;
+        [[NSScanner scannerWithString:[deviceToken substringWithRange:NSMakeRange(index, 2)]] scanHexInt:&byte];
+        unsigned char tokenByte = (unsigned char)byte;
+        [tokenData appendBytes:&tokenByte length:1];
     }
+    [[PushIOManager sharedInstance] didRegisterForRemoteNotificationsWithDeviceToken:tokenData];
+    [self sendPluginResult:result withResponse:nil andError:nil];
 }
 
 

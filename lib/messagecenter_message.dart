@@ -13,6 +13,11 @@ class MessageCenterMessage {
   final String? sentTimestamp;
   final String? expiryTimestamp;
   final Map<String, String>? customKeyValuePairs;
+  String? _readStatus;
+  String? _readStatusTimestamp;
+
+  String? get readStatus => _readStatus;
+  String? get readStatusTimestamp => _readStatusTimestamp;
 
   MessageCenterMessage(
       this.messageID,
@@ -41,7 +46,9 @@ class MessageCenterMessage {
         json['expiryTimestamp'],
         (json['customKeyValuePairs'] != null)
             ? Map<String, String>.from(json['customKeyValuePairs'])
-            : null);
+            : null)
+      .._readStatus = json['readStatus']
+      .._readStatusTimestamp = json['readStatusTimestamp'];
   }
 
   Map<String, dynamic> toJson() => {
@@ -55,6 +62,8 @@ class MessageCenterMessage {
         'richMessageURL': richMessageURL,
         'sentTimestamp': sentTimestamp,
         'expiryTimestamp': expiryTimestamp,
-        'customKeyValuePairs': customKeyValuePairs
+        'customKeyValuePairs': customKeyValuePairs,
+        if (readStatus != null) 'readStatus': readStatus,
+        if (readStatusTimestamp != null) 'readStatusTimestamp': readStatusTimestamp,
       };
 }

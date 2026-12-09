@@ -10,14 +10,15 @@ class InteractiveNotificationCategory {
   static InteractiveNotificationCategory fromJson(dynamic json) {
     return InteractiveNotificationCategory(
         json['orcl_category'],
-        json['orcl_btns'].map<InteractiveNotificationButton>((dynamic payload) {
-          return InteractiveNotificationButton.fromJson(payload);
-        }).toList());
+        (json['orcl_btns'] as List?)?.map((dynamic payload) {
+              return InteractiveNotificationButton.fromJson(payload);
+            }).toList() ??
+            []);
   }
 
   Map<String, dynamic> toJson() => {
         'orcl_category': category,
-        'orcl_btns': notificationButtons!.map((e) => e.toJson()).toList()
+        'orcl_btns': notificationButtons?.map((e) => e.toJson()).toList() ?? []
       };
 }
 
