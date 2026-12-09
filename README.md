@@ -18,6 +18,7 @@ This plugin makes it easy to integrate the Responsys Mobile SDK with your Flutte
   * [Configure And Register](#configure-and-register)
   * [User Identification](#user-identification)
   * [Engagements And Conversion](#engagements-and-conversion)
+  * [UBI Analytics Integration](https://github.com/oracle-samples/pushiomanager-flutter/wiki/UBI-Analytics-Integration)
   * [In-App Messages](#in-app-messages)
   * [Message Center](#message-center)
   * [Geofences And Beacons](#geofences-and-beacons)
