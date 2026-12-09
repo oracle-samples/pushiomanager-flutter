@@ -167,6 +167,71 @@ public class PushIOManagerFlutterPlugin
         }
     };
 
+    private static final Map<String, MessageCenterReply> messageStatusRequests = new HashMap<>();
+    private final Set<MessageCenterReply> messageCenterReplies = new java.util.HashSet<>();
+
+    private static final class MessageCenterReply implements java.lang.reflect.InvocationHandler, Runnable {
+        final WeakReference<PushIOManagerFlutterPlugin> owner;
+        final Handler handler;
+        final String messageId;
+        Result result;
+
+        MessageCenterReply(PushIOManagerFlutterPlugin plugin, Result result, String messageId) {
+            this.owner = new WeakReference<>(plugin);
+            this.handler = plugin.mUIThreadHandler;
+            this.messageId = messageId;
+            this.result = result;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) {
+            switch (method.getName()) {
+                case "onSuccess":
+                    handler.post(() -> finish(null, null, null, null, true));
+                    break;
+                case "onFailure":
+                    handler.post(() -> finish(null, "message_status_error", (String) args[1], args[0], true));
+                    break;
+                case "onUnreadCount":
+                    int count = (Integer) args[0];
+                    handler.post(() -> {
+                        if (count < 0) {
+                            finish(null, "unread_count_error", "The SDK could not read the unread count", null, true);
+                        } else {
+                            finish(count, null, null, null, true);
+                        }
+                    });
+                    break;
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "equals":
+                    return proxy == args[0];
+                case "toString":
+                    return "FlutterMessageCenterCallback";
+            }
+            return null;
+        }
+
+        @Override
+        public void run() {
+            finish(null, "callback_timeout", "The SDK did not confirm the Message Center operation", messageId, false);
+        }
+
+        void finish(Object value, String code, String message, Object details, boolean nativeFinished) {
+            if (nativeFinished && messageId != null) {
+                messageStatusRequests.remove(messageId, this);
+            }
+            if (result == null) return;
+            handler.removeCallbacks(this);
+            PushIOManagerFlutterPlugin plugin = owner.get();
+            if (plugin != null) plugin.messageCenterReplies.remove(this);
+            Result reply = result;
+            result = null;
+            if (code == null) reply.success(value);
+            else reply.error(code, message, details);
+        }
+    }
+
     private static final class RichContentRequest implements PIOMCRichContentListener {
         final String messageID;
         final WeakReference<PushIOManagerFlutterPlugin> owner;
@@ -303,6 +368,9 @@ public class PushIOManagerFlutterPlugin
             if (reply != null) {
                 reply.error("engine_detached", "Flutter engine detached during collector operation", null);
             }
+        }
+        for (MessageCenterReply pending : new ArrayList<>(messageCenterReplies)) {
+            pending.finish(null, "engine_detached", "Flutter engine detached during Message Center operation", null, false);
         }
         coreCollectorResults.clear();
         // Do not interrupt an in-flight native send or stop the process-wide collector.
@@ -652,6 +720,106 @@ public class PushIOManagerFlutterPlugin
             });
         } catch (PIOMCMessageException e) {
             result.error(e.getMessage(), null, null);
+        }
+    }
+
+    private void trackMessageCenterMessageStatus(MethodCall call, Result result) {
+        Object messageId = call.arguments instanceof Map && call.hasArgument("messageID") ? call.argument("messageID") : null;
+        Object status = call.arguments instanceof Map && call.hasArgument("status") ? call.argument("status") : null;
+        if (!(messageId instanceof String) || ((String) messageId).isEmpty()
+                || !messageId.equals(((String) messageId).trim()) || !(status instanceof Boolean)) {
+            result.error("invalid_argument", "A message ID and a Boolean read status are required", null);
+            return;
+        }
+        messageCenterRequest(call, result, (String) messageId, (Boolean) status);
+    }
+
+    private void getMessageCenterUnreadCount(MethodCall call, Result result) {
+        if (!(call.arguments instanceof String) || ((String) call.arguments).trim().isEmpty()) {
+            result.error("invalid_argument", "A Message Center name is required", null);
+            return;
+        }
+        messageCenterRequest(call, result, (String) call.arguments, null);
+    }
+
+    private void messageCenterRequest(MethodCall call, Result result, String key, Boolean status) {
+        MessageCenterReply pending = new MessageCenterReply(this, result, status == null ? null : key);
+        try {
+            Class<?> callbackType;
+            Method operation;
+            if (status == null) {
+                callbackType = Class.forName("com.pushio.manager.PushIOManager$UnreadMessageCountCallback");
+                operation = PushIOManager.class.getMethod("getMessageCenterUnreadCount", String.class, callbackType);
+            } else {
+                if (!(Boolean) PushIOManager.class.getMethod("isMCMessageReadStatusEnabled").invoke(mPushIOManager)) {
+                    result.error("feature_disabled", "Enable Message Center read status before tracking message status", null);
+                    return;
+                }
+                if (messageStatusRequests.containsKey(key)) {
+                    result.error("message_status_in_progress", "A read status update is pending for this message", key);
+                    return;
+                }
+                callbackType = Class.forName("com.pushio.manager.PIOMCMessageStatusListener");
+                operation = PushIOManager.class.getMethod("trackMessageCenterMessageStatus", String.class, boolean.class, callbackType);
+            }
+            Object callback = Proxy.newProxyInstance(callbackType.getClassLoader(), new Class<?>[]{callbackType}, pending);
+            messageCenterReplies.add(pending);
+            mUIThreadHandler.postDelayed(pending, status == null ? 30_000L : 60_000L);
+            if (status == null) {
+                operation.invoke(mPushIOManager, key, callback);
+            } else {
+                messageStatusRequests.put(key, pending);
+                operation.invoke(mPushIOManager, key, status, callback);
+            }
+        } catch (NoSuchMethodException | ClassNotFoundException e) {
+            pending.finish(null, "unsupported_operation", "This Android SDK does not support " + call.method, null, true);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            pending.finish(null, "message_center_error", cause.getMessage(), key, true);
+        }
+    }
+
+    private void setMCMessageReadStatusEnabled(MethodCall call, Result result) {
+        messageSetting(call, result, "setMCMessageReadStatusEnabled");
+    }
+
+    private void isMCMessageReadStatusEnabled(MethodCall call, Result result) {
+        messageSetting(call, result, "isMCMessageReadStatusEnabled");
+    }
+
+    private void setInAppMessageVideoAutoPlay(MethodCall call, Result result) {
+        messageSetting(call, result, "setIAMVideoAutoPlay");
+    }
+
+    private void setInAppMessageVideoAutoDismiss(MethodCall call, Result result) {
+        messageSetting(call, result, "setIAMVideoAutoDismiss");
+    }
+
+    private void getInAppMessageVideoAutoPlayStatus(MethodCall call, Result result) {
+        messageSetting(call, result, "isIAMVideoAutoPlayEnabled");
+    }
+
+    private void getInAppMessageVideoAutoDismissStatus(MethodCall call, Result result) {
+        messageSetting(call, result, "isIAMVideoAutoDismissEnabled");
+    }
+
+    private void messageSetting(MethodCall call, Result result, String nativeMethod) {
+        try {
+            if (nativeMethod.startsWith("set")) {
+                if (!(call.arguments instanceof Boolean)) {
+                    result.error("invalid_argument", "Expected a Boolean setting", null);
+                    return;
+                }
+                PushIOManager.class.getMethod(nativeMethod, boolean.class).invoke(mPushIOManager, call.arguments);
+                result.success(null);
+            } else {
+                result.success(PushIOManager.class.getMethod(nativeMethod).invoke(mPushIOManager));
+            }
+        } catch (NoSuchMethodException e) {
+            result.error("unsupported_operation", "This Android SDK does not support " + call.method, null);
+        } catch (Exception e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            result.error("message_setting_error", cause.getMessage(), null);
         }
     }
 

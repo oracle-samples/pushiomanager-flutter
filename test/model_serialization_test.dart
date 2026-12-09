@@ -4,9 +4,38 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pushiomanager_flutter/beacon_region.dart';
 import 'package:pushiomanager_flutter/conversion_event.dart';
 import 'package:pushiomanager_flutter/geo_region.dart';
+import 'package:pushiomanager_flutter/messagecenter_message.dart';
 import 'package:pushiomanager_flutter/pushiomanager_flutter.dart';
 
 void main() {
+  test('Message Center preserves the legacy constructor and JSON shape', () {
+    final message = MessageCenterMessage(
+        'm1', null, null, null, 'offers', null, null, null, null, null, null);
+    final json = message.toJson();
+    expect(json.containsKey('readStatus'), isFalse);
+    expect(json.containsKey('readStatusTimestamp'), isFalse);
+
+    final decoded = MessageCenterMessage.fromJson(json);
+    expect(decoded.readStatus, isNull);
+    expect(decoded.readStatusTimestamp, isNull);
+    expect(decoded.toJson(), json);
+  });
+
+  test('Message Center preserves read status and its timestamp', () {
+    for (final status in ['R', 'U']) {
+      const timestamp = '2026-12-09T10:00:00Z';
+      final message = MessageCenterMessage.fromJson({
+        'messageID': 'm1',
+        'readStatus': status,
+        'readStatusTimestamp': timestamp,
+      });
+      expect(message.readStatus, status);
+      expect(message.readStatusTimestamp, timestamp);
+      expect(message.toJson()['readStatus'], status);
+      expect(message.toJson()['readStatusTimestamp'], timestamp);
+    }
+  });
+
   test('product models require a string type when decoding JSON', () {
     for (final type in [null, 1]) {
       expect(

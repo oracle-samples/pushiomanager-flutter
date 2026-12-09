@@ -27,6 +27,67 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  test('Message Center sends read and unread updates and returns the native count',
+      () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'isMCMessageReadStatusEnabled') return true;
+      if (call.method == 'getMessageCenterUnreadCount') return 3;
+      return null;
+    });
+
+    await PushIOManager.setMCMessageReadStatusEnabled(true);
+    expect(await PushIOManager.isMCMessageReadStatusEnabled(), isTrue);
+    await PushIOManager.trackMessageCenterMessageStatus('m1', true);
+    await PushIOManager.trackMessageCenterMessageStatus('m1', false);
+    expect(await PushIOManager.getMessageCenterUnreadCount('offers'), 3);
+
+    expect(calls.map((call) => [call.method, call.arguments]), [
+      ['setMCMessageReadStatusEnabled', true],
+      ['isMCMessageReadStatusEnabled', null],
+      ['trackMessageCenterMessageStatus', {'messageID': 'm1', 'status': true}],
+      ['trackMessageCenterMessageStatus', {'messageID': 'm1', 'status': false}],
+      ['getMessageCenterUnreadCount', 'offers'],
+    ]);
+  });
+
+  test('in-app video controls forward independent playback and dismissal settings',
+      () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'getInAppMessageVideoAutoPlayStatus') return false;
+      if (call.method == 'getInAppMessageVideoAutoDismissStatus') return true;
+      return null;
+    });
+
+    await PushIOManager.setInAppMessageVideoAutoPlay(false);
+    await PushIOManager.setInAppMessageVideoAutoDismiss(true);
+    expect(await PushIOManager.getInAppMessageVideoAutoPlayStatus(), isFalse);
+    expect(await PushIOManager.getInAppMessageVideoAutoDismissStatus(), isTrue);
+
+    expect(calls.map((call) => [call.method, call.arguments]), [
+      ['setInAppMessageVideoAutoPlay', false],
+      ['setInAppMessageVideoAutoDismiss', true],
+      ['getInAppMessageVideoAutoPlayStatus', null],
+      ['getInAppMessageVideoAutoDismissStatus', null],
+    ]);
+  });
+
+  test('native Message Center and video errors reach the caller', () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'unsupported_operation', details: call.method);
+    });
+
+    final unsupported = throwsA(isA<PlatformException>()
+        .having((error) => error.code, 'code', 'unsupported_operation'));
+    await expectLater(PushIOManager.trackMessageCenterMessageStatus('m1', true),
+        unsupported);
+    await expectLater(PushIOManager.getMessageCenterUnreadCount('offers'),
+        unsupported);
+    await expectLater(PushIOManager.getInAppMessageVideoAutoPlayStatus(),
+        unsupported);
+  });
+
   test(
     'iOS authorization encodes categories and buttons for the native channel',
     () async {

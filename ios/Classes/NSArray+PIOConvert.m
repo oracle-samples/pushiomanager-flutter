@@ -29,6 +29,10 @@
     dictionary[@"sentTimestamp"] = [self dateToString:message.sentTimestamp];
     dictionary[@"expiryTimestamp"] = [self dateToString:message.expiryTimestamp];
     dictionary[@"customKeyValuePairs"] = message.customKeyValuePairs;
+#if __has_include(<CXMobileSDK/CXMobileSDK.h>)
+    dictionary[@"readStatus"] = message.readStatus;
+    dictionary[@"readStatusTimestamp"] = [self dateToString:message.readStatusTimestamp];
+#endif
     [messages addObject:dictionary];
   }
         

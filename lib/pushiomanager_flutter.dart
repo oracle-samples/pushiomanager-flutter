@@ -1167,6 +1167,27 @@ class PushIOManager {
     return await _channel.invokeMethod('setMessageCenterEnabled', isEnabled);
   }
 
+  static Future<void> setMCMessageReadStatusEnabled(bool enable) {
+    return _channel.invokeMethod<void>('setMCMessageReadStatusEnabled', enable);
+  }
+
+  static Future<bool> isMCMessageReadStatusEnabled() async {
+    return (await _channel.invokeMethod<bool>('isMCMessageReadStatusEnabled'))!;
+  }
+
+  static Future<void> trackMessageCenterMessageStatus(
+      String messageID, bool readStatus) {
+    return _channel.invokeMethod<void>('trackMessageCenterMessageStatus', {
+      'messageID': messageID,
+      'status': readStatus,
+    });
+  }
+
+  static Future<int> getMessageCenterUnreadCount(String messageCenterName) async {
+    return (await _channel.invokeMethod<int>(
+        'getMessageCenterUnreadCount', messageCenterName))!;
+  }
+
   static Future<Map<String, String>> fetchRichContentForMessage(
       String messageID) async {
     Map<dynamic, dynamic> response =
@@ -1445,6 +1466,22 @@ class PushIOManager {
 
   static Future<void> setInAppMessageBannerHeight(double height) async {
     return await _channel.invokeMethod('setInAppMessageBannerHeight', height);
+  }
+
+  static Future<void> setInAppMessageVideoAutoPlay(bool enable) {
+    return _channel.invokeMethod<void>('setInAppMessageVideoAutoPlay', enable);
+  }
+
+  static Future<bool> getInAppMessageVideoAutoPlayStatus() async {
+    return (await _channel.invokeMethod<bool>('getInAppMessageVideoAutoPlayStatus'))!;
+  }
+
+  static Future<void> setInAppMessageVideoAutoDismiss(bool enable) {
+    return _channel.invokeMethod<void>('setInAppMessageVideoAutoDismiss', enable);
+  }
+
+  static Future<bool> getInAppMessageVideoAutoDismissStatus() async {
+    return (await _channel.invokeMethod<bool>('getInAppMessageVideoAutoDismissStatus'))!;
   }
 
   static Future<double?> getInAppMessageBannerHeight() async {
